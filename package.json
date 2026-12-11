@@ -1,8 +1,8 @@
 {
-  "name": "online-feixingqi",
-  "version": "1.0.0",
+  "name": "online-task-feixingqi",
+  "version": "2.0.0",
   "private": true,
-  "description": "基于 Express 和 Socket.IO 的 2–4 人在线飞行棋",
+  "description": "双人在线任务飞行棋：任务卡、惩罚卡、可更新卡池",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

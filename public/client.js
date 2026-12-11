@@ -1,23 +1,39 @@
 const socket = io();
-const B = window.FlyBoard;
-const home = document.querySelector('#home');
-const game = document.querySelector('#game');
-const canvas = document.querySelector('#board');
-const ctx = canvas.getContext('2d');
-const homeError = document.querySelector('#home-error');
-const toast = document.querySelector('#toast');
-const effectsLayer = document.querySelector('#effects-layer');
-const resultDialog = document.querySelector('#result-dialog');
-const diceEl = document.querySelector('#dice');
+const $ = (selector) => document.querySelector(selector);
+const homeEl = $('#home');
+const gameEl = $('#game');
+const toast = $('#toast');
+const effectsLayer = $('#effects-layer');
+const diceEl = $('#dice');
 
-const GRID = 15;
-const COLOR_HEX = { r: '#d9483b', g: '#3f9b5a', y: '#e0a823', b: '#3b78c9' };
-const COLOR_SOFT = { r: '#f6d9d4', g: '#d8ecdc', y: '#f8eac4', b: '#d6e3f5' };
-const COLOR_DARK = { r: '#a8322a', g: '#2c7443', y: '#b07f10', b: '#2a5a9c' };
-// 让自己的机场始终在左下角：按颜色决定把棋盘逆时针转几次 90°。
-const VIEW_TURNS = { r: 1, g: 2, y: 3, b: 0 };
-const PLANE_GLYPH = '✈︎';
-const STEP_MS = { takeoff: 320, step: 150, jump: 300, fly: 560 };
+const AVATARS = ['🐱', '🐶', '🐰', '🦊', '🐼', '🐸', '🐧', '🦄', '🐯', '🐨', '🐹', '🐙'];
+const PLAYER_HEX = { r: '#ff6b5e', b: '#4da3ff' };
+const TIER_META = {
+  normal: { kind: 'task', label: '普通任务', bg: '#ff8a3d', edge: '#d9661c' },
+  deep: { kind: 'task', label: '走心真心话', bg: '#b45cd6', edge: '#8a3aab' },
+  light: { kind: 'penalty', label: '轻度', bg: '#2fae84', edge: '#1f8564' },
+  medium: { kind: 'penalty', label: '中度', bg: '#e0912a', edge: '#b06f17' },
+  heavy: { kind: 'penalty', label: '狠一点', bg: '#f0456a', edge: '#c42a4e' },
+};
+const TIERS_OF = { task: ['normal', 'deep'], penalty: ['light', 'medium', 'heavy'] };
+const SQUARE_INFO = {
+  start: () => ['🚩', '起点'],
+  finish: () => ['🏁', '终点'],
+  task: () => ['任', ''],
+  forward: (square) => ['⏩', `前进${square.value}`],
+  back: (square) => ['⏪', `后退${square.value}`],
+  again: () => ['🎲', '再掷'],
+  pause: () => ['⏸', '暂停'],
+  swap: () => ['🔄', '换位'],
+};
+const LANDING_TOAST = {
+  forward: (square) => `⏩ 前进 ${square.value} 格！`,
+  back: (square) => `⏪ 后退 ${square.value} 格`,
+  again: () => '🎲 再掷一次！',
+  pause: () => '⏸ 暂停一回合',
+  swap: () => '🔄 交换位置！',
+};
+const STEP_MS = 190;
 const ITEM_META = {
   egg: { icon: '🥚', name: '鸡蛋' },
   tomato: { icon: '🍅', name: '番茄' },
@@ -28,675 +44,839 @@ const ITEM_META = {
 };
 
 let state = null;
-let toastTimer;
+let pool = { cards: [], words: {} };
+let display = null;
+let busyUntil = 0;
+let moveAnimating = false;
+let timers = [];
+let lastDiceSeq = null;
+let lastMoveSeq = null;
+let shownCardSeq = null;
+let builtBoardKey = null;
+let renderedFeedId = 0;
+let feedRoom = null;
 let announcedGame = null;
-let lastSeenDiceSeq = null;
-let lastSeenMoveSeq = null;
-let diceRollingUntil = 0;
-let animation = null;
-let frameRequested = false;
-let movePending = false;
-let itemTarget = null;
+let poolTab = 'task';
+let poolFilter = 'all';
+let submitTier = 'light';
 let itemCooldownUntil = 0;
 let effectsEnabled = true;
 let soundEnabled = true;
 let audioContext = null;
 
-const colorName = (color) => B.COLOR_NAMES[color];
+/* ---------- 本地记住昵称和头像 ---------- */
+const storage = {
+  get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+  set(key, value) { try { localStorage.setItem(key, value); } catch { /* 无痕模式等情况下不保存 */ } },
+};
+let myAvatar = AVATARS.includes(storage.get('avatar')) ? storage.get('avatar') : AVATARS[Math.floor(Math.random() * AVATARS.length)];
+$('#name-input').value = storage.get('name') || '';
 
-document.querySelector('#create-room').addEventListener('click', () => {
-  homeError.textContent = '';
+function renderAvatarGrid() {
+  const grid = $('#avatar-grid');
+  grid.textContent = '';
+  for (const avatar of AVATARS) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'avatar-opt';
+    button.textContent = avatar;
+    button.setAttribute('role', 'radio');
+    button.setAttribute('aria-checked', String(avatar === myAvatar));
+    button.addEventListener('click', () => {
+      myAvatar = avatar;
+      storage.set('avatar', avatar);
+      renderAvatarGrid();
+    });
+    grid.append(button);
+  }
+}
+renderAvatarGrid();
+
+function profile() {
+  const name = $('#name-input').value.trim().slice(0, 10);
+  storage.set('name', name);
+  return { name, avatar: myAvatar };
+}
+
+/* ---------- 首页 ---------- */
+$('#create-room').addEventListener('click', () => {
+  $('#home-error').textContent = '';
   if (soundEnabled) primeAudio();
-  socket.emit('createRoom');
+  socket.emit('createRoom', profile());
 });
-document.querySelector('#join-room').addEventListener('click', joinRoom);
-document.querySelector('#room-code-input').addEventListener('keydown', (event) => {
-  if (event.key === 'Enter') joinRoom();
-});
-document.querySelector('#room-code-input').addEventListener('input', (event) => {
-  event.target.value = event.target.value.replace(/\D/g, '').slice(0, 4);
-});
-document.querySelector('#back-home').addEventListener('click', () => {
-  if (state?.started && !state.result && !isOut() && !window.confirm('返回首页会退出当前对局，确定吗？')) return;
-  socket.emit('leaveRoom');
-  game.hidden = true;
-  home.hidden = false;
-  state = null;
-});
-document.querySelector('#start-game').addEventListener('click', () => socket.emit('startGame'));
-document.querySelector('#roll-dice').addEventListener('click', () => {
-  if (soundEnabled) primeAudio();
-  socket.emit('rollDice');
-});
-document.querySelector('#rematch').addEventListener('click', () => socket.emit('rematch'));
-document.querySelector('#resign').addEventListener('click', () => {
-  if (window.confirm('确定要认输吗？你的飞机会全部撤出本局。')) socket.emit('resign');
-});
-document.querySelector('#close-result').addEventListener('click', () => { resultDialog.hidden = true; });
-document.querySelectorAll('.item-button').forEach((button) => {
-  button.addEventListener('click', () => throwItem(button.dataset.item));
-});
-document.querySelector('#item-fold').addEventListener('click', (event) => {
-  const toolbar = document.querySelector('#item-toolbar');
-  const expanded = toolbar.classList.toggle('is-open');
-  event.currentTarget.setAttribute('aria-expanded', String(expanded));
-});
-document.querySelector('#effects-toggle').addEventListener('click', (event) => {
-  effectsEnabled = !effectsEnabled;
-  event.currentTarget.setAttribute('aria-pressed', String(effectsEnabled));
-});
-document.querySelector('#sound-toggle').addEventListener('click', (event) => {
-  soundEnabled = !soundEnabled;
-  event.currentTarget.setAttribute('aria-pressed', String(soundEnabled));
-  if (soundEnabled) primeAudio();
-});
-document.querySelector('#player-cards').addEventListener('click', (event) => {
-  const card = event.target.closest('.player-card.targetable');
-  if (!card) return;
-  itemTarget = card.dataset.color;
-  renderPlayerCards();
-});
-setInterval(updateItemButtons, 120);
-canvas.addEventListener('click', onBoardClick);
-window.addEventListener('resize', requestRender);
-if ('ResizeObserver' in window) new ResizeObserver(requestRender).observe(canvas.parentElement);
+$('#join-room').addEventListener('click', joinRoom);
+$('#room-code-input').addEventListener('keydown', (event) => { if (event.key === 'Enter') joinRoom(); });
+$('#room-code-input').addEventListener('input', (event) => { event.target.value = event.target.value.replace(/\D/g, '').slice(0, 4); });
 
 function joinRoom() {
-  homeError.textContent = '';
-  const code = document.querySelector('#room-code-input').value.trim();
+  $('#home-error').textContent = '';
+  const code = $('#room-code-input').value.trim();
   if (!/^\d{4}$/.test(code)) {
-    homeError.textContent = '请输入 4 位数字房间码。';
+    $('#home-error').textContent = '房间码是 4 位数字。';
     return;
   }
   if (soundEnabled) primeAudio();
-  socket.emit('joinRoom', { code });
+  socket.emit('joinRoom', { code, ...profile() });
 }
 
-socket.on('roomState', (nextState) => {
-  const previous = state;
-  state = nextState;
-  movePending = false;
-  home.hidden = true;
-  game.hidden = false;
-  homeError.textContent = '';
-
-  if (!previous || previous.code !== state.code || previous.gameNumber !== state.gameNumber) {
-    // 新房间或新的一局：不回放旧动画。
-    lastSeenDiceSeq = state.dice?.seq ?? null;
-    lastSeenMoveSeq = state.lastMove?.seq ?? null;
-    animation = null;
-    resultDialog.hidden = true;
+/* ---------- 顶栏 ---------- */
+$('#back-home').addEventListener('click', () => {
+  if (state?.phase === 'playing' && !window.confirm('现在离开会直接判负，确定离开吗？')) return;
+  socket.emit('leaveRoom');
+  state = null;
+  clearTimers();
+  gameEl.hidden = true;
+  homeEl.hidden = false;
+});
+$('#room-chip').addEventListener('click', async () => {
+  if (!state) return;
+  try {
+    await navigator.clipboard.writeText(state.code);
+    showToast(`房间码 ${state.code} 已复制`);
+  } catch {
+    showToast(`房间码是 ${state.code}`);
   }
-  if (state.dice && state.dice.seq !== lastSeenDiceSeq) {
-    lastSeenDiceSeq = state.dice.seq;
+});
+$('#sound-toggle').addEventListener('click', (event) => {
+  soundEnabled = !soundEnabled;
+  event.currentTarget.setAttribute('aria-pressed', String(soundEnabled));
+  event.currentTarget.textContent = soundEnabled ? '🔊' : '🔇';
+  if (soundEnabled) primeAudio();
+});
+$('#effects-toggle').addEventListener('click', (event) => {
+  effectsEnabled = !effectsEnabled;
+  event.currentTarget.setAttribute('aria-pressed', String(effectsEnabled));
+});
+
+/* ---------- 对局操作 ---------- */
+$('#start-game').addEventListener('click', () => socket.emit('startGame'));
+$('#roll-dice').addEventListener('click', () => {
+  if (soundEnabled) primeAudio();
+  socket.emit('rollDice');
+});
+$('#rematch').addEventListener('click', () => socket.emit('rematch'));
+$('#to-lobby').addEventListener('click', () => socket.emit('backToLobby'));
+$('#resign').addEventListener('click', () => { if (window.confirm('确定认输吗？')) socket.emit('resign'); });
+$('#chat-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const input = $('#chat-input');
+  const text = input.value.trim();
+  if (!text) return;
+  socket.emit('chat', { text });
+  input.value = '';
+});
+document.querySelectorAll('.item').forEach((button) => button.addEventListener('click', () => throwItem(button.dataset.item)));
+document.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', () => { $(`#${button.dataset.close}`).hidden = true; }));
+document.querySelectorAll('.overlay').forEach((overlay) => overlay.addEventListener('click', (event) => { if (event.target === overlay) overlay.hidden = true; }));
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') document.querySelectorAll('.overlay').forEach((overlay) => { overlay.hidden = true; });
+});
+window.addEventListener('resize', () => scheduleLayout());
+window.matchMedia('(max-width: 760px)').addEventListener('change', () => { builtBoardKey = null; render(); });
+setInterval(updateItemButtons, 150);
+
+const isBusy = () => Date.now() < busyUntil;
+const other = (color) => (color === 'r' ? 'b' : 'r');
+const playerOf = (color) => state?.players.find((player) => player.color === color);
+const nameOf = (color) => playerOf(color)?.name || (color === 'r' ? '红方' : '蓝方');
+
+/* ---------- 服务器消息 ---------- */
+socket.on('pool', (nextPool) => {
+  pool = nextPool;
+  if (!$('#pool-dialog').hidden) renderPool();
+});
+
+socket.on('roomState', (next) => {
+  const previous = state;
+  state = next;
+  homeEl.hidden = true;
+  gameEl.hidden = false;
+
+  const freshGame = !previous || previous.code !== state.code || previous.gameNumber !== state.gameNumber || previous.phase === 'lobby';
+  if (freshGame || !state.positions) {
+    clearTimers();
+    display = state.positions ? { ...state.positions } : null;
+    lastDiceSeq = state.dice?.seq ?? null;
+    lastMoveSeq = state.lastMove?.seq ?? null;
+    shownCardSeq = null;
+  }
+  let delay = 0;
+  if (state.dice && state.dice.seq !== lastDiceSeq) {
+    lastDiceSeq = state.dice.seq;
     rollDiceAnimation(state.dice.value);
+    delay = 640;
   } else if (state.dice) {
     setDiceFace(state.dice.value);
   }
-  if (state.lastMove && state.lastMove.seq !== lastSeenMoveSeq) {
-    lastSeenMoveSeq = state.lastMove.seq;
-    startMoveAnimation(state.lastMove);
+  if (state.lastMove && state.lastMove.seq !== lastMoveSeq) {
+    lastMoveSeq = state.lastMove.seq;
+    playMove(state.lastMove, delay);
+  } else if (!isBusy() && state.positions) {
+    display = { ...state.positions };
   }
-  if (itemTarget && !state.players.some((player) => player.color === itemTarget && !player.isYou)) itemTarget = null;
-
-  renderState();
-  if (state.result && announcedGame !== `${state.code}:${state.gameNumber}`) {
+  render();
+  if (state.phase === 'over' && announcedGame !== `${state.code}:${state.gameNumber}`) {
     announcedGame = `${state.code}:${state.gameNumber}`;
-    // 等最后一步动画放完再弹结果。
-    setTimeout(showResult, animation ? animationDuration(animation.move) + 200 : 300);
+    if (soundEnabled) setTimeout(() => playFanfare(state.result?.winner === state.myColor), Math.max(0, busyUntil - Date.now()));
   }
 });
 
 socket.on('gameError', (message) => {
-  movePending = false;
-  if (home.hidden) showToast(message);
-  else homeError.textContent = message;
+  if (!homeEl.hidden) $('#home-error').textContent = message;
+  else showToast(message);
 });
-socket.on('gameNotice', showToast);
+socket.on('gameNotice', (message) => {
+  showToast(message);
+  if (message.includes('投稿成功')) {
+    $('#submit-dialog').hidden = true;
+    $('#submit-text').value = '';
+  }
+});
 socket.on('itemThrown', onItemThrown);
 socket.on('itemError', (message) => {
   itemCooldownUntil = 0;
-  updateItemButtons();
   showToast(message);
 });
 
-const me = () => state?.players.find((player) => player.isYou);
-const isOut = () => Boolean(me()?.out);
-const isMyTurn = () => Boolean(state && state.started && !state.result && state.turn === state.myColor && !isOut());
-
-function renderState() {
+/* ---------- 渲染 ---------- */
+function render() {
   if (!state) return;
-  document.querySelector('#room-code').textContent = state.code;
-  document.querySelector('#player-color').textContent = `你是${colorName(state.myColor)}`;
-  document.querySelector('#player-count').textContent = `${state.players.length} / 4`;
-  const status = document.querySelector('#game-status');
-  const turnLabel = document.querySelector('#turn-label');
-  const sideHint = document.querySelector('#side-hint');
-  const rolling = Date.now() < diceRollingUntil;
-
-  const lobby = !state.started;
-  document.querySelector('#dice-panel').hidden = lobby;
-  const startButton = document.querySelector('#start-game');
-  startButton.hidden = !lobby || !state.isHost;
-  startButton.disabled = state.players.length < 2;
-  startButton.textContent = state.players.length < 2 ? '至少 2 人才能开始' : `开始游戏（${state.players.length} 人）`;
-
-  const rollButton = document.querySelector('#roll-dice');
-  rollButton.disabled = !(isMyTurn() && state.phase === 'roll') || rolling;
-  rollButton.textContent = isMyTurn() && state.phase === 'roll' ? '掷骰子' : isMyTurn() && state.phase === 'move' ? '选择飞机' : '等待中';
-  diceEl.classList.toggle('is-six', Boolean(state.dice && state.dice.value === 6 && !rolling));
-
-  document.querySelector('#live-actions').hidden = !(state.started && !state.result && !isOut());
-  const rematch = document.querySelector('#rematch');
-  rematch.hidden = !state.result;
-  rematch.disabled = state.rematchRequested;
-  rematch.textContent = state.rematchRequested ? '已申请再来一局' : '再来一局';
-  document.querySelector('#rematch-status').textContent = state.result && state.rematchVotes > 0
-    ? `已同意 ${state.rematchVotes}/${state.players.length}，全部同意后开始` : '';
-
-  if (lobby) {
-    status.textContent = '等待开始'; status.className = 'status-pill waiting';
-    turnLabel.textContent = '等待开始';
-    sideHint.textContent = state.isHost
-      ? '把房间码分享给朋友。2–4 人到齐后点击「开始游戏」。'
-      : '已加入房间，等待房主开始游戏。';
-  } else if (state.result) {
-    const won = state.result.winner === state.myColor;
-    status.textContent = won ? '你获胜了！' : '本局结束'; status.className = 'status-pill active';
-    turnLabel.textContent = `${colorName(state.result.winner)}获胜`;
-    sideHint.textContent = '所有人都点击「再来一局」后开始新的一局；新朋友也可以在这时加入。';
-  } else if (isOut()) {
-    status.textContent = '你已退出本局'; status.className = 'status-pill';
-    turnLabel.textContent = colorName(state.turn);
-    sideHint.textContent = '你可以继续观战，本局结束后可以一起再来一局。';
-  } else if (isMyTurn()) {
-    const picking = state.phase === 'move' && !rolling;
-    status.textContent = picking ? '选择要走的飞机' : '轮到你掷骰子';
-    status.className = 'status-pill active';
-    turnLabel.textContent = `${colorName(state.turn)}（你）`;
-    sideHint.textContent = picking
-      ? `你掷出了 ${state.dice.value}，点击棋盘上闪烁的飞机。`
-      : '点击「掷骰子」。掷出 6 可以起飞，并且能再掷一次。';
-  } else {
-    status.textContent = `等待${colorName(state.turn)}`; status.className = 'status-pill';
-    turnLabel.textContent = colorName(state.turn);
-    sideHint.textContent = state.phase === 'move' ? `${colorName(state.turn)}正在选择飞机…` : `${colorName(state.turn)}正在掷骰子…`;
+  $('#room-code').textContent = state.code;
+  const lobby = state.phase === 'lobby';
+  $('#lobby').hidden = !lobby;
+  $('#board-zone').hidden = lobby;
+  $('#dice-dock').hidden = lobby;
+  $('#resign').hidden = state.phase !== 'playing';
+  renderSeats();
+  if (lobby) renderLobby();
+  else {
+    renderBoard();
+    renderDock();
+    renderCard();
+    renderResult();
   }
-
-  renderPlayerCards();
-  renderLog();
+  renderFeed();
   updateItemButtons();
-  canvas.classList.toggle('can-pick', isMyTurn() && state.phase === 'move');
-  requestRender();
 }
 
-function renderPlayerCards() {
-  const container = document.querySelector('#player-cards');
-  container.textContent = '';
-  if (!itemTarget && state) {
-    const others = state.players.filter((player) => !player.isYou);
-    itemTarget = others[0]?.color || null;
+function renderSeats() {
+  const me = state.myColor;
+  const rival = other(me);
+  const fill = (element, color) => {
+    const player = playerOf(color);
+    element.textContent = '';
+    element.style.setProperty('--seat-color', PLAYER_HEX[color]);
+    element.classList.toggle('is-turn', state.phase === 'playing' && state.turn === color && Boolean(player));
+    const avatar = document.createElement('div');
+    avatar.className = `seat-avatar${player ? '' : ' empty'}`;
+    avatar.textContent = player ? player.avatar : '?';
+    const info = document.createElement('div');
+    info.className = 'seat-info';
+    const name = document.createElement('p');
+    name.className = 'seat-name';
+    name.textContent = player ? `${player.name}${player.isYou ? '（你）' : ''}` : '等对方加入';
+    const meta = document.createElement('p');
+    meta.className = 'seat-meta';
+    if (!player) meta.textContent = '点上面的房间码复制给对方';
+    else if (state.phase === 'lobby') meta.textContent = player.isHost ? '房主' : '已就位';
+    else {
+      const position = display ? display[color] : 0;
+      meta.textContent = `第 ${position} 格${state.paused?.[color] ? ' · 暂停中' : ''}`;
+      const pass = document.createElement('span');
+      pass.className = `pass-badge${state.freePass?.[color] > 0 ? '' : ' used'}`;
+      pass.textContent = ' 🛡️';
+      pass.title = state.freePass?.[color] > 0 ? '免死金牌还在' : '免死金牌已用掉';
+      meta.append(pass);
+    }
+    info.append(name, meta);
+    element.append(avatar, info);
+  };
+  fill($('#seat-me'), me);
+  fill($('#seat-rival'), rival);
+  const arrow = $('#turn-arrow');
+  if (state.phase === 'playing') arrow.textContent = state.turn === me ? '◀' : '▶';
+  else arrow.textContent = '对';
+}
+
+function renderLobby() {
+  for (const kind of ['task', 'penalty']) {
+    const row = $(kind === 'task' ? '#task-tiers' : '#penalty-tiers');
+    row.textContent = '';
+    for (const tier of TIERS_OF[kind]) {
+      const meta = TIER_META[tier];
+      const on = Boolean(state.tiers[tier]);
+      const button = document.createElement('button');
+      button.className = 'tier-toggle';
+      button.style.setProperty('--tier-bg', meta.bg);
+      button.style.setProperty('--tier-edge', meta.edge);
+      button.setAttribute('aria-pressed', String(on));
+      const tick = document.createElement('span');
+      tick.className = 'tick';
+      tick.textContent = on ? '✓' : '';
+      const label = document.createElement('span');
+      label.textContent = meta.label;
+      const count = document.createElement('small');
+      count.textContent = `${state.tierCounts[tier] || 0} 张`;
+      button.append(tick, label, count);
+      button.addEventListener('click', () => socket.emit('setTier', { tier, enabled: !on }));
+      row.append(button);
+    }
   }
-  for (const color of B.COLORS) {
-    const player = state.players.find((participant) => participant.color === color);
-    const card = document.createElement('div');
-    card.className = 'player-card';
-    card.id = `card-${color}`;
-    card.dataset.color = color;
-    card.style.setProperty('--turn-color', COLOR_HEX[color]);
-    const chip = document.createElement('span');
-    chip.className = `player-chip chip-${color}`;
-    const copy = document.createElement('span');
-    copy.className = 'player-card-copy';
-    const title = document.createElement('strong');
-    const sub = document.createElement('small');
-    if (player) {
-      title.textContent = player.isYou ? `${colorName(color)}（你）` : colorName(color);
-      sub.textContent = player.out ? '已退出' : player.isHost ? '房主' : '玩家';
-      if (state.started && state.turn === color && !state.result) card.classList.add('is-turn');
-      if (player.out) card.classList.add('is-out');
-      if (!player.isYou) {
-        card.classList.add('targetable');
-        card.title = '点选后可以向他扔道具';
-        if (itemTarget === color) card.classList.add('is-target');
+  const ready = state.players.length === 2;
+  $('#start-game').disabled = !ready;
+  $('#start-game').textContent = ready ? '开始游戏' : '等对方加入后开始';
+}
+
+/* ---------- 棋盘 ---------- */
+const boardCols = () => (window.matchMedia('(max-width: 760px)').matches ? 6 : 8);
+
+function renderBoard() {
+  if (!state.board) return;
+  const cols = boardCols();
+  const key = `${state.code}:${state.gameNumber}:${cols}`;
+  if (builtBoardKey !== key) {
+    builtBoardKey = key;
+    const tiles = $('#tiles');
+    tiles.textContent = '';
+    tiles.style.setProperty('--cols', cols);
+    state.board.forEach((square, index) => {
+      const row = Math.floor(index / cols);
+      const offset = index % cols;
+      const col = row % 2 === 0 ? offset : cols - 1 - offset;
+      const tile = document.createElement('div');
+      tile.className = `tile t-${square.type}`;
+      tile.id = `tile-${index}`;
+      tile.style.gridRow = String(row + 1);
+      tile.style.gridColumn = String(col + 1);
+      const [icon, label] = SQUARE_INFO[square.type](square);
+      tile.title = square.type === 'task' ? `第 ${index} 格：任务格，踩到抽一张任务卡` : `第 ${index} 格：${label || icon}`;
+      const no = document.createElement('span'); no.className = 'tile-no'; no.textContent = index;
+      const iconEl = document.createElement('span'); iconEl.className = 'tile-icon'; iconEl.textContent = icon;
+      tile.append(no, iconEl);
+      if (label) {
+        const labelEl = document.createElement('span'); labelEl.className = 'tile-label'; labelEl.textContent = label;
+        tile.append(labelEl);
       }
-    } else {
-      chip.className = 'player-chip waiting-chip';
-      card.classList.add('is-empty');
-      title.textContent = colorName(color);
-      sub.textContent = state.started && !state.result ? '本局未参加' : '空位';
+      tiles.append(tile);
+    });
+    const tokens = $('#tokens');
+    tokens.textContent = '';
+    for (const color of ['r', 'b']) {
+      const token = document.createElement('div');
+      token.className = 'token';
+      token.id = `token-${color}`;
+      token.style.setProperty('--token-color', PLAYER_HEX[color]);
+      const bob = document.createElement('span');
+      bob.className = 'bob';
+      token.append(bob);
+      tokens.append(token);
     }
-    copy.append(title, sub);
-    card.append(chip, copy);
-    if (player && state.started) {
-      const arrived = document.createElement('span');
-      arrived.className = 'arrived';
-      arrived.textContent = `${player.arrived}/4`;
-      arrived.title = '已到达终点的飞机';
-      card.append(arrived);
-    }
-    container.append(card);
+    scheduleLayout();
   }
-  const target = document.querySelector('#item-target');
-  target.textContent = itemTarget ? `→ ${colorName(itemTarget)}` : '';
+  for (const color of ['r', 'b']) {
+    const token = $(`#token-${color}`);
+    if (token) token.querySelector('.bob').textContent = playerOf(color)?.avatar || (color === 'r' ? '🔴' : '🔵');
+  }
+  placeTokens();
 }
 
-function renderLog() {
-  const list = document.querySelector('#event-log');
-  list.textContent = '';
-  for (const line of state.log) {
-    const li = document.createElement('li');
-    li.textContent = line;
-    list.append(li);
-  }
-  if (!state.log.length) {
-    const li = document.createElement('li');
-    li.textContent = '开局后这里会显示掷骰子、起飞、撞机等动态。';
-    list.append(li);
-  }
-  list.scrollTop = list.scrollHeight;
+let layoutFrame = 0;
+function scheduleLayout() {
+  if (layoutFrame) return;
+  layoutFrame = requestAnimationFrame(() => {
+    layoutFrame = 0;
+    drawRoad();
+    placeTokens(false);
+  });
 }
 
-/* ---------- 骰子 ---------- */
+function tileCenter(index) {
+  const tile = $(`#tile-${index}`);
+  if (!tile) return null;
+  return { x: tile.offsetLeft + tile.offsetWidth / 2, y: tile.offsetTop + tile.offsetHeight / 2, size: tile.offsetWidth };
+}
 
+// 把所有格子的中心连成一条虚线小路，看出蛇形的走向。
+function drawRoad() {
+  const svg = $('#road');
+  if (!state?.board || !svg) return;
+  const points = state.board.map((_, index) => tileCenter(index)).filter(Boolean);
+  if (!points.length) return;
+  const d = points.map((point, i) => `${i ? 'L' : 'M'}${point.x.toFixed(1)} ${point.y.toFixed(1)}`).join(' ');
+  svg.innerHTML = `<path d="${d}" fill="none" stroke="rgba(255,255,255,.09)" stroke-width="${Math.max(10, points[0].size * .32)}" stroke-linejoin="round" stroke-linecap="round"/>`
+    + `<path d="${d}" fill="none" stroke="rgba(255,255,255,.22)" stroke-width="2" stroke-dasharray="2 9" stroke-linecap="round"/>`;
+}
+
+function placeTokens(animate = true) {
+  if (!display || !state?.board) return;
+  const same = display.r === display.b;
+  for (const color of ['r', 'b']) {
+    const token = $(`#token-${color}`);
+    const center = tileCenter(display[color]);
+    if (!token || !center) continue;
+    const present = Boolean(playerOf(color)) || state.phase === 'over';
+    token.hidden = !present;
+    const size = Math.round(center.size * .56);
+    const shift = same ? (color === state.myColor ? -1 : 1) * size * .3 : 0;
+    token.style.setProperty('--size', `${size}px`);
+    if (!animate) token.style.transition = 'none';
+    token.style.transform = `translate(${center.x - size / 2 + shift}px, ${center.y - size / 2 - (same ? 0 : size * .08)}px)`;
+    if (!animate) requestAnimationFrame(() => { token.style.transition = ''; });
+    token.style.zIndex = color === state.turn ? '2' : '1';
+  }
+}
+
+function hopToken(color) {
+  const token = $(`#token-${color}`);
+  if (!token) return;
+  token.classList.remove('hop');
+  void token.offsetWidth;
+  token.classList.add('hop');
+}
+
+/* ---------- 骰子与走棋动画 ---------- */
 function setDiceFace(value) {
   diceEl.dataset.value = String(value);
-  diceEl.setAttribute('aria-label', `骰子：${value} 点`);
+  diceEl.setAttribute('aria-label', `骰子 ${value} 点`);
 }
 
 function rollDiceAnimation(finalValue) {
-  const duration = 600;
-  diceRollingUntil = Date.now() + duration;
+  const duration = 620;
+  busyUntil = Math.max(busyUntil, Date.now() + duration);
   diceEl.classList.remove('rolling');
   void diceEl.offsetWidth;
   diceEl.classList.add('rolling');
   if (soundEnabled) playDiceSound();
-  const timer = setInterval(() => setDiceFace(1 + Math.floor(Math.random() * 6)), 70);
-  setTimeout(() => {
-    clearInterval(timer);
+  const ticker = setInterval(() => setDiceFace(1 + Math.floor(Math.random() * 6)), 80);
+  timers.push(ticker);
+  timers.push(setTimeout(() => {
+    clearInterval(ticker);
     setDiceFace(finalValue);
     diceEl.classList.remove('rolling');
-    renderState();
-  }, duration);
+    if (!moveAnimating && state?.positions) display = { ...state.positions };
+    render();
+  }, duration));
 }
 
-/* ---------- 棋盘坐标与绘制 ---------- */
-
-function metrics() {
-  const rect = canvas.getBoundingClientRect();
-  return { rect, size: rect.width, cell: rect.width / GRID };
+function clearTimers() {
+  for (const timer of timers) { clearTimeout(timer); clearInterval(timer); }
+  timers = [];
+  busyUntil = 0;
+  moveAnimating = false;
 }
 
-// 输入浮点格坐标 [row, col]，返回旋转后画布上的像素点。
-function toPixel(row, col, cell) {
-  let x = col; let y = row;
-  const turns = state ? VIEW_TURNS[state.myColor] : 0;
-  for (let i = 0; i < turns; i++) [x, y] = [y, GRID - x];
-  return [x * cell, y * cell];
-}
-
-function cellRect(row, col, cell, inset = 0) {
-  const corners = [toPixel(row, col, cell), toPixel(row + 1, col + 1, cell)];
-  const x = Math.min(corners[0][0], corners[1][0]) + inset;
-  const y = Math.min(corners[0][1], corners[1][1]) + inset;
-  return [x, y, cell - inset * 2, cell - inset * 2];
-}
-
-function roundRect(x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
-}
-
-function requestRender() {
-  if (frameRequested) return;
-  frameRequested = true;
-  requestAnimationFrame(() => {
-    frameRequested = false;
-    drawBoard();
-    const pulsing = isMyTurn() && state.phase === 'move' && Date.now() >= diceRollingUntil;
-    if (animation || pulsing) requestRender();
+function playMove(move, delay) {
+  if (!display) display = { r: 0, b: 0 };
+  display[move.color] = move.from;
+  moveAnimating = true;
+  const total = delay + move.path.length * STEP_MS;
+  busyUntil = Math.max(busyUntil, Date.now() + total + 120);
+  move.path.forEach((position, index) => {
+    timers.push(setTimeout(() => {
+      display[move.color] = position;
+      const last = index === move.path.length - 1;
+      if (move.kind === 'swap' && last) display = { ...state.positions };
+      hopToken(move.color);
+      if (move.kind === 'swap' && last) hopToken(other(move.color));
+      if (soundEnabled) playTone(320 + index * 22, .05, 'triangle', .035);
+      placeTokens();
+      renderSeats();
+    }, delay + (index + 1) * STEP_MS));
   });
+  timers.push(setTimeout(() => {
+    display = { ...state.positions };
+    busyUntil = 0;
+    moveAnimating = false;
+    afterLanding(move);
+    render();
+  }, total + 140));
 }
 
-function drawBoard() {
-  if (!state || game.hidden) return;
-  const { rect, size, cell } = metrics();
-  if (!rect.width) return;
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.round(size * dpr);
-  canvas.height = Math.round(size * dpr);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-  ctx.fillStyle = '#fbf8f1';
-  roundRect(0, 0, size, size, cell * .35);
-  ctx.fill();
-
-  drawHangars(cell);
-  drawCenter(cell);
-  drawTrack(cell);
-  drawFlights(cell);
-  drawPlanes(cell);
-}
-
-function drawHangars(cell) {
-  for (const color of B.COLORS) {
-    const [r0, c0] = B.HANGAR[color];
-    const [x, y] = cellRect(r0, c0, cell, 0);
-    const [x2, y2] = cellRect(r0 + 5, c0 + 5, cell, 0);
-    const left = Math.min(x, x2); const top = Math.min(y, y2);
-    const side = 6 * cell;
-    const present = state.players.some((player) => player.color === color);
-    ctx.save();
-    ctx.globalAlpha = present ? 1 : .45;
-    roundRect(left + cell * .25, top + cell * .25, side - cell * .5, side - cell * .5, cell * .6);
-    ctx.fillStyle = COLOR_SOFT[color];
-    ctx.fill();
-    ctx.lineWidth = Math.max(1.5, cell * .06);
-    ctx.strokeStyle = COLOR_HEX[color];
-    ctx.stroke();
-    for (let i = 0; i < 4; i++) {
-      const [cr, cc] = B.cellOf(color, -1, i);
-      const [px, py] = toPixel(cr, cc, cell);
-      ctx.beginPath(); ctx.arc(px, py, cell * .62, 0, Math.PI * 2);
-      ctx.fillStyle = '#fffdf7'; ctx.fill();
-      ctx.lineWidth = Math.max(1, cell * .04); ctx.strokeStyle = COLOR_HEX[color] + '88'; ctx.stroke();
+function afterLanding(move) {
+  const landing = Math.min(state.finish, move.from + (state.dice?.value || 0));
+  const square = state.board?.[landing];
+  const tile = $(`#tile-${landing}`);
+  if (tile) {
+    tile.classList.remove('pulse');
+    void tile.offsetWidth;
+    tile.classList.add('pulse');
+  }
+  if (square && LANDING_TOAST[square.type]) {
+    const who = move.color === state.myColor ? '你' : nameOf(move.color);
+    showToast(`${who}踩到 ${LANDING_TOAST[square.type](square)}`);
+    if (soundEnabled) {
+      if (['forward', 'again'].includes(square.type)) { playTone(660, .1, 'triangle', .05); setTimeout(() => playTone(880, .14, 'triangle', .05), 90); }
+      else if (['back', 'pause'].includes(square.type)) { playTone(330, .12, 'triangle', .05); setTimeout(() => playTone(220, .16, 'triangle', .05), 100); }
+      else if (square.type === 'swap') { playTone(520, .1, 'sine', .05); setTimeout(() => playTone(520, .1, 'sine', .05), 140); }
     }
-    const [lr, lc] = [r0 + 3, c0 + 3];
-    const [lx, ly] = toPixel(lr, lc, cell);
-    ctx.fillStyle = COLOR_DARK[color];
-    ctx.font = `600 ${cell * .36}px "DM Sans", "Noto Sans SC", sans-serif`;
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.globalAlpha = present ? .75 : .35;
-    ctx.fillText('机场', lx, ly);
-    ctx.restore();
   }
 }
 
-function drawCenter(cell) {
-  const center = toPixel(7.5, 7.5, cell);
-  const corners = { tl: toPixel(6, 6, cell), tr: toPixel(6, 9, cell), br: toPixel(9, 9, cell), bl: toPixel(9, 6, cell) };
-  const triangles = { r: [corners.tl, corners.bl], g: [corners.tl, corners.tr], y: [corners.tr, corners.br], b: [corners.bl, corners.br] };
-  for (const color of B.COLORS) {
-    const [a, b] = triangles[color];
-    ctx.beginPath(); ctx.moveTo(...a); ctx.lineTo(...b); ctx.lineTo(...center); ctx.closePath();
-    ctx.fillStyle = COLOR_HEX[color]; ctx.fill();
-    ctx.lineWidth = 2; ctx.strokeStyle = '#fbf8f1'; ctx.stroke();
-  }
-  ctx.beginPath(); ctx.arc(...center, cell * .42, 0, Math.PI * 2);
-  ctx.fillStyle = '#fffdf7'; ctx.fill();
-  ctx.fillStyle = '#5d5a52';
-  ctx.font = `700 ${cell * .3}px "DM Sans", "Noto Sans SC", sans-serif`;
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText('终点', ...center);
+/* ---------- 操作台 ---------- */
+function renderDock() {
+  const dock = $('#dice-dock');
+  const me = state.myColor;
+  const myTurn = state.phase === 'playing' && state.turn === me;
+  const canRoll = myTurn && state.step === 'roll' && !isBusy();
+  dock.classList.toggle('my-turn', canRoll);
+  $('#roll-dice').disabled = !canRoll;
+  let text;
+  if (state.phase === 'over') text = state.result.winner === me ? '你赢了 🎉' : `${nameOf(state.result.winner)}赢了`;
+  else if (state.players.length < 2) text = '对方离开了';
+  else if (state.step === 'task') text = state.card?.color === me ? '你在做任务' : `${nameOf(state.card?.color)}在做任务`;
+  else if (state.step === 'penalty') text = state.card?.color === me ? '你在受罚 😈' : `${nameOf(state.card?.color)}在受罚 😈`;
+  else text = myTurn ? '轮到你了！' : `等${nameOf(state.turn)}掷骰子`;
+  $('#turn-text').textContent = text;
+  $('#roll-dice').textContent = canRoll ? '掷骰子' : myTurn && state.step === 'roll' ? '…' : '等待中';
 }
 
-function drawTrack(cell) {
-  const inset = cell * .06;
-  const radius = cell * .2;
-  const paint = (row, col, color, strong) => {
-    const [x, y, w, h] = cellRect(row, col, cell, inset);
-    roundRect(x, y, w, h, radius);
-    ctx.fillStyle = strong ? COLOR_HEX[color] : COLOR_SOFT[color];
-    ctx.fill();
-    ctx.lineWidth = 1; ctx.strokeStyle = COLOR_HEX[color]; ctx.stroke();
-    return [x + w / 2, y + h / 2];
+/* ---------- 抽卡 ---------- */
+function renderCard() {
+  const stage = $('#card-stage');
+  const card = state.card;
+  if (!card || state.phase !== 'playing' || isBusy()) {
+    stage.hidden = true;
+    if (!card) shownCardSeq = null;
+    return;
+  }
+  const me = state.myColor;
+  const mine = card.color === me;
+  const flip = $('#flip-card');
+  const isNew = shownCardSeq !== card.seq;
+  stage.hidden = false;
+  flip.classList.toggle('kind-penalty', card.kind === 'penalty');
+  $('#card-kind').textContent = card.kind === 'task' ? '任务' : '惩罚';
+  $('#card-tier').textContent = TIER_META[card.tier]?.label || '';
+  $('#card-text').textContent = card.text;
+  const owner = playerOf(card.color);
+  $('#card-owner').textContent = `${owner?.avatar || ''} ${mine ? '你' : nameOf(card.color)}抽到 · 第 ${card.square} 格`;
+  if (isNew) {
+    shownCardSeq = card.seq;
+    flip.classList.remove('is-open');
+    void flip.offsetWidth;
+    setTimeout(() => flip.classList.add('is-open'), 120);
+    if (soundEnabled) {
+      if (card.kind === 'task') { playTone(660, .12, 'sine', .05); setTimeout(() => playTone(990, .16, 'sine', .045), 110); }
+      else { playTone(392, .14, 'sawtooth', .04); setTimeout(() => playTone(277, .22, 'sawtooth', .04), 140); }
+    }
+  }
+
+  const actions = $('#card-actions');
+  actions.textContent = '';
+  const add = (label, className, handler) => {
+    const button = document.createElement('button');
+    button.className = `btn ${className}`;
+    button.textContent = label;
+    button.addEventListener('click', handler);
+    actions.append(button);
+    return button;
   };
-  B.TRACK.forEach(([row, col], index) => {
-    const color = B.trackColor(index);
-    const [cx, cy] = paint(row, col, color, true);
-    const startOf = B.COLORS.find((c) => B.START[c] === index);
-    const flyOf = B.COLORS.find((c) => B.trackIndex(c, B.FLY_FROM) === index);
-    ctx.fillStyle = 'rgba(255,255,255,.95)';
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    if (startOf) {
-      ctx.font = `700 ${cell * .38}px "Noto Sans SC", sans-serif`;
-      ctx.fillText('起', cx, cy);
-    } else if (flyOf) {
-      ctx.font = `${cell * .5}px "Segoe UI Symbol", "Noto Sans Symbols 2", "DejaVu Sans", sans-serif`;
-      ctx.fillText(PLANE_GLYPH, cx, cy);
-    }
-  });
-  for (const color of B.COLORS) {
-    for (const [row, col] of B.LANES[color]) paint(row, col, color, false);
-  }
-}
-
-function drawFlights(cell) {
-  ctx.save();
-  ctx.setLineDash([cell * .18, cell * .14]);
-  ctx.lineWidth = Math.max(1.5, cell * .07);
-  ctx.lineCap = 'round';
-  for (const color of B.COLORS) {
-    const from = B.cellOf(color, B.FLY_FROM, 0);
-    const to = B.cellOf(color, B.FLY_TO, 0);
-    const [x1, y1] = toPixel(...from, cell);
-    const [x2, y2] = toPixel(...to, cell);
-    ctx.strokeStyle = COLOR_HEX[color] + 'aa';
-    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-  }
-  ctx.restore();
-}
-
-/** 返回所有飞机要画的位置；动画进行中的飞机和被撞飞机单独处理。 */
-function planePlacements() {
-  const placements = [];
-  const animating = animation && animation.move;
-  for (const color of Object.keys(state.planes || {})) {
-    state.planes[color].forEach((progress, plane) => {
-      if (animating && animating.color === color && animating.plane === plane) return;
-      const hit = animating?.captured.find((entry) => entry.color === color && entry.plane === plane);
-      const shownProgress = hit && !animation.impactShown ? hit.progress : progress;
-      placements.push({ color, plane, progress: shownProgress });
+  const doer = nameOf(card.color);
+  const judge = nameOf(other(card.color));
+  if (card.kind === 'task' && mine) {
+    $('#card-hint').textContent = `做完等${judge}判定。真心话可以在右边聊天框里打字回答。`;
+    if (card.canSwap) add('换一张（限一次）', 'btn-ghost', () => socket.emit('swapCard'));
+  } else if (card.kind === 'task') {
+    $('#card-hint').textContent = `${doer}做到了吗？没做到要抽一张惩罚卡。`;
+    add('没做到', 'btn-danger', () => socket.emit('judgeTask', { done: false }));
+    add('完成了 ✓', 'btn-good', () => socket.emit('judgeTask', { done: true }));
+  } else if (mine) {
+    $('#card-hint').textContent = `执行完由${judge}确认。${state.freePass[me] > 0 ? '实在不想做，可以用掉这局唯一的免死金牌。' : '免死金牌已经用掉了，乖乖受罚吧。'}`;
+    if (state.freePass[me] > 0) add('🛡️ 用免死金牌', 'btn-pass', () => {
+      if (window.confirm('这局只有一块免死金牌，确定现在用吗？')) socket.emit('usePass');
     });
-  }
-  return placements;
-}
-
-function drawPlanes(cell) {
-  const groups = new Map();
-  for (const placement of planePlacements()) {
-    const [row, col] = B.cellOf(placement.color, placement.progress, placement.plane);
-    const key = `${placement.color}:${row}:${col}`;
-    if (!groups.has(key)) groups.set(key, { ...placement, row, col, count: 0, planes: [] });
-    const group = groups.get(key);
-    group.count += 1;
-    group.planes.push(placement.plane);
-  }
-  const movable = isMyTurn() && state.phase === 'move' && Date.now() >= diceRollingUntil && !movePending ? state.movable : [];
-  const pulse = (Math.sin(Date.now() / 180) + 1) / 2;
-  for (const group of groups.values()) {
-    const [x, y] = toPixel(group.row, group.col, cell);
-    const canMove = group.color === state.myColor && group.planes.some((plane) => movable.includes(plane));
-    drawPlane(x, y, cell, group.color, canMove ? pulse : null, group.count);
-  }
-  if (animation) {
-    const position = animationPosition(animation, cell);
-    if (position) drawPlane(position.x, position.y, cell * position.scale, animation.move.color, null, 1, position.lift);
+  } else {
+    $('#card-hint').textContent = `看${doer}执行完惩罚，再点确认。`;
+    add('已执行 ✓', 'btn-good', () => socket.emit('confirmPenalty'));
   }
 }
 
-function drawPlane(x, y, cell, color, pulse, count, lift = 0) {
-  const radius = cell * .4;
-  ctx.save();
-  if (pulse !== null) {
-    ctx.beginPath(); ctx.arc(x, y, radius + cell * (.12 + pulse * .14), 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(255, 214, 92, ${.35 + pulse * .35})`; ctx.fill();
-  }
-  ctx.shadowColor = 'rgba(40, 30, 15, .35)';
-  ctx.shadowBlur = cell * (.12 + lift * .4);
-  ctx.shadowOffsetY = cell * (.05 + lift * .3);
-  ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2);
-  ctx.fillStyle = COLOR_HEX[color]; ctx.fill();
-  ctx.shadowColor = 'transparent';
-  ctx.lineWidth = Math.max(1.5, cell * .07); ctx.strokeStyle = '#ffffff'; ctx.stroke();
-  ctx.fillStyle = '#ffffff';
-  ctx.font = `${radius * 1.25}px "Segoe UI Symbol", "Noto Sans Symbols 2", "DejaVu Sans", sans-serif`;
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText(PLANE_GLYPH, x, y + radius * .05);
-  if (count > 1) {
-    const bx = x + radius * .78; const by = y - radius * .78;
-    ctx.beginPath(); ctx.arc(bx, by, radius * .48, 0, Math.PI * 2);
-    ctx.fillStyle = '#2d302c'; ctx.fill();
-    ctx.fillStyle = '#fff';
-    ctx.font = `700 ${radius * .62}px "DM Sans", sans-serif`;
-    ctx.fillText(String(count), bx, by + radius * .03);
-  }
-  ctx.restore();
-}
-
-/* ---------- 走棋动画 ---------- */
-
-function animationDuration(move) {
-  return move.path.reduce((total, step) => total + STEP_MS[step.kind], 0);
-}
-
-function startMoveAnimation(move) {
-  if (!effectsEnabled) {
-    afterMoveEffects(move);
+function renderResult() {
+  const stage = $('#result-stage');
+  if (state.phase !== 'over' || isBusy()) {
+    stage.hidden = true;
     return;
   }
-  animation = { move, start: performance.now(), impactShown: false, soundIndex: -1 };
-  requestRender();
+  stage.hidden = false;
+  const won = state.result.winner === state.myColor;
+  $('#result-mark').textContent = won ? '🏆' : (playerOf(state.result.winner)?.avatar || '🎲');
+  $('#result-title').textContent = won ? '你赢了！' : `${nameOf(state.result.winner)}赢了`;
+  let desc = won ? '第一个冲到了终点。' : '对方先到了终点，下一局扳回来！';
+  if (state.result.resigned) desc = won ? '对方认输了。' : '你认输了。';
+  if (state.result.left) desc = '对方离开了房间。等对方回来，或者把房间码发给新朋友。';
+  $('#result-desc').textContent = desc;
+  const twoPlayers = state.players.length === 2;
+  $('#rematch').disabled = state.rematchRequested || !twoPlayers;
+  $('#rematch').textContent = state.rematchRequested ? '等对方同意…' : '再来一局';
+  $('#to-lobby').disabled = !twoPlayers;
+  $('#rematch-status').textContent = state.rematchVotes > 0 && !state.rematchRequested ? '对方想再来一局！' : '再来一局时棋盘会重新打乱，输家先掷。';
 }
 
-function animationPosition(anim, cell) {
-  const { move } = anim;
-  const elapsed = performance.now() - anim.start;
-  let consumed = 0;
-  let previous = B.cellOf(move.color, move.from, move.plane);
-  for (let i = 0; i < move.path.length; i++) {
-    const step = move.path[i];
-    const duration = STEP_MS[step.kind];
-    const target = B.cellOf(move.color, step.progress, move.plane);
-    if (elapsed < consumed + duration) {
-      if (anim.soundIndex < i) {
-        anim.soundIndex = i;
-        if (soundEnabled) playStepSound(step.kind);
-      }
-      const t = (elapsed - consumed) / duration;
-      const eased = t < .5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
-      const row = previous[0] + (target[0] - previous[0]) * eased;
-      const col = previous[1] + (target[1] - previous[1]) * eased;
-      const [x, y] = toPixel(row, col, cell);
-      const hop = Math.sin(Math.PI * t);
-      const lift = step.kind === 'fly' ? hop * 1 : step.kind === 'jump' ? hop * .6 : hop * .25;
-      return { x, y: y - lift * cell * .5, scale: 1 + lift * .35, lift };
+/* ---------- 动态与聊天 ---------- */
+function renderFeed() {
+  const list = $('#feed');
+  if (feedRoom !== state.code) {
+    feedRoom = state.code;
+    renderedFeedId = 0;
+    list.textContent = '';
+  }
+  const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+  let added = false;
+  for (const entry of state.feed) {
+    if (entry.id <= renderedFeedId) continue;
+    renderedFeedId = entry.id;
+    added = true;
+    const li = document.createElement('li');
+    if (entry.type === 'chat') {
+      const mine = entry.color === state.myColor;
+      li.className = `msg${mine ? ' mine' : ''}`;
+      li.style.setProperty('--c', PLAYER_HEX[entry.color]);
+      const avatar = document.createElement('span');
+      avatar.className = 'av';
+      avatar.textContent = playerOf(entry.color)?.avatar || '🙂';
+      const bubble = document.createElement('span');
+      bubble.className = 'bubble';
+      bubble.textContent = entry.text;
+      li.append(avatar, bubble);
+      if (!mine && soundEnabled) playTone(880, .06, 'sine', .03);
+    } else {
+      li.className = `sys ${entry.tone || ''}`;
+      li.textContent = entry.text;
     }
-    consumed += duration;
-    previous = target;
+    list.append(li);
   }
-  // 动画结束
-  const finished = animation;
-  animation = null;
-  if (finished) afterMoveEffects(finished.move);
-  return null;
+  while (list.children.length > 150) list.firstChild.remove();
+  if (added && nearBottom) list.scrollTop = list.scrollHeight;
 }
 
-function afterMoveEffects(move) {
-  if (move.captured.length) {
-    if (soundEnabled) playCaptureSound();
-    if (effectsEnabled) shakeScreen(false);
-    if (move.color === state?.myColor) showToast(`撞回了${move.captured.map((hit) => colorName(hit.color)).join('、')}的飞机！`);
-    else if (move.captured.some((hit) => hit.color === state?.myColor)) showToast(`你的飞机被${colorName(move.color)}撞回机场了！`);
-  } else if (move.path.at(-1)?.progress >= B.GOAL && soundEnabled) {
-    playTone(880, .18, 'sine', .06);
-    setTimeout(() => playTone(1320, .22, 'sine', .05), 110);
+/* ---------- 卡池管理 ---------- */
+$('#open-pool').addEventListener('click', () => {
+  $('#pool-dialog').hidden = false;
+  renderPool();
+});
+document.querySelectorAll('.tab').forEach((tab) => tab.addEventListener('click', () => {
+  poolTab = tab.dataset.tab;
+  poolFilter = 'all';
+  renderPool();
+}));
+
+function renderPool() {
+  document.querySelectorAll('.tab').forEach((tab) => tab.classList.toggle('is-on', tab.dataset.tab === poolTab));
+  $('#pool-cards').hidden = poolTab === 'words';
+  $('#pool-words').hidden = poolTab !== 'words';
+  $('#pool-count').textContent = `共 ${pool.cards.length} 张卡`;
+  if (poolTab === 'words') return renderWords();
+
+  const tiers = TIERS_OF[poolTab];
+  const filter = $('#pool-filter');
+  filter.textContent = '';
+  for (const key of ['all', ...tiers]) {
+    const chip = document.createElement('button');
+    chip.className = `chip-btn${poolFilter === key ? ' is-on' : ''}`;
+    const count = key === 'all' ? pool.cards.filter((card) => card.kind === poolTab).length : pool.cards.filter((card) => card.tier === key).length;
+    chip.textContent = `${key === 'all' ? '全部' : TIER_META[key].label} ${count}`;
+    chip.addEventListener('click', () => { poolFilter = key; renderPool(); });
+    filter.append(chip);
   }
-  requestRender();
+  const select = $('#add-tier');
+  const keep = select.value;
+  select.textContent = '';
+  for (const tier of tiers) {
+    const option = document.createElement('option');
+    option.value = tier;
+    option.textContent = TIER_META[tier].label;
+    select.append(option);
+  }
+  select.value = tiers.includes(poolFilter) ? poolFilter : tiers.includes(keep) ? keep : tiers[0];
+
+  const list = $('#card-list');
+  list.textContent = '';
+  const cards = pool.cards.filter((card) => card.kind === poolTab && (poolFilter === 'all' || card.tier === poolFilter)).slice().reverse();
+  if (!cards.length) {
+    const li = document.createElement('li');
+    li.className = 'empty';
+    li.textContent = '这一档还没有卡，在上面加一张吧。';
+    list.append(li);
+  }
+  for (const card of cards) {
+    const li = document.createElement('li');
+    const dot = document.createElement('span');
+    dot.className = 'tier-dot';
+    dot.style.setProperty('--dot', TIER_META[card.tier].bg);
+    dot.title = TIER_META[card.tier].label;
+    const text = document.createElement('span');
+    text.className = 'text';
+    // 模板词高亮显示
+    for (const part of card.text.split(/(\{[^{}]{1,8}\})/)) {
+      if (!part) continue;
+      if (/^\{[^{}]{1,8}\}$/.test(part)) {
+        const slot = document.createElement('span');
+        slot.className = 'slot';
+        slot.textContent = part.slice(1, -1);
+        slot.title = pool.words[part.slice(1, -1)] ? `从「${part.slice(1, -1)}」词库随机抽` : '词库里没有这个名字，会原样显示';
+        text.append(slot);
+      } else {
+        text.append(document.createTextNode(part));
+      }
+    }
+    const del = document.createElement('button');
+    del.className = 'del';
+    del.textContent = '✕';
+    del.title = '删除这张卡';
+    del.setAttribute('aria-label', `删除：${card.text}`);
+    del.addEventListener('click', () => socket.emit('deleteCard', { id: card.id }));
+    li.append(dot, text, del);
+    list.append(li);
+  }
 }
 
-/* ---------- 点击飞机 ---------- */
+$('#add-card-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const text = $('#add-text').value.trim();
+  if (!text) return;
+  socket.emit('submitCard', { tier: $('#add-tier').value, text });
+  $('#add-text').value = '';
+});
 
-function onBoardClick(event) {
-  if (!isMyTurn() || state.phase !== 'move' || movePending || Date.now() < diceRollingUntil) return;
-  const { rect, cell } = metrics();
-  const x = event.clientX - rect.left;
-  const y = event.clientY - rect.top;
-  let best = null;
-  for (const plane of state.movable) {
-    const progress = state.planes[state.myColor][plane];
-    const [px, py] = toPixel(...B.cellOf(state.myColor, progress, plane), cell);
-    const distance = Math.hypot(px - x, py - y);
-    if (distance < cell * .75 && (!best || distance < best.distance)) best = { plane, distance };
+const splitWords = (value) => value.split(/[\s,，、;；]+/).map((word) => word.trim()).filter(Boolean);
+
+function renderWords() {
+  const list = $('#word-list');
+  list.textContent = '';
+  for (const [key, words] of Object.entries(pool.words)) {
+    const row = document.createElement('div');
+    row.className = 'word-row';
+    const label = document.createElement('span');
+    label.className = 'key';
+    label.textContent = `{${key}}`;
+    const input = document.createElement('input');
+    input.className = 'text-input';
+    input.value = words.join('，');
+    input.setAttribute('aria-label', `${key}词库`);
+    input.addEventListener('change', () => {
+      const next = splitWords(input.value);
+      if (!next.length && !window.confirm(`清空后会删除「${key}」词库，确定吗？`)) {
+        input.value = words.join('，');
+        return;
+      }
+      socket.emit('setWords', { key, words: next });
+      showToast(next.length ? `「${key}」词库已保存` : `已删除「${key}」词库`);
+    });
+    const del = document.createElement('button');
+    del.className = 'icon-btn';
+    del.textContent = '🗑';
+    del.title = `删除「${key}」词库`;
+    del.addEventListener('click', () => {
+      if (window.confirm(`删除「${key}」词库？用到它的卡会原样显示 {${key}}。`)) socket.emit('setWords', { key, words: [] });
+    });
+    row.append(label, input, del);
+    list.append(row);
   }
-  if (!best) {
-    showToast('点击闪烁的飞机来移动它。');
-    return;
-  }
-  movePending = true;
-  socket.emit('movePlane', { plane: best.plane });
 }
 
-/* ---------- 结果 ---------- */
+$('#add-word-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const key = $('#new-word-key').value.trim().replace(/[{}]/g, '');
+  const words = splitWords($('#new-word-values').value);
+  if (!key || !words.length) return showToast('词库名和词都要填。');
+  socket.emit('setWords', { key, words });
+  $('#new-word-key').value = '';
+  $('#new-word-values').value = '';
+  showToast(`新建了「${key}」词库，卡面里写 {${key}} 就能用`);
+});
 
-function showResult() {
-  if (!state?.result) return;
-  const { winner, reason } = state.result;
-  const won = winner === state.myColor;
-  document.querySelector('#result-mark').textContent = won ? '🏆' : '✈︎';
-  document.querySelector('#result-title').textContent = won ? '恭喜你获胜！' : `${colorName(winner)}获胜`;
-  document.querySelector('#result-description').textContent = reason === 'last'
-    ? '其他玩家都已退出本局。'
-    : won ? '你的四架飞机全部到达终点。' : `${colorName(winner)}的四架飞机最先全部到达终点，再接再厉！`;
-  resultDialog.hidden = false;
+$('#export-pool').addEventListener('click', () => {
+  const data = { version: 1, exportedAt: new Date().toISOString(), cards: pool.cards, words: pool.words };
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = `任务飞行棋卡池-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+});
+$('#import-file').addEventListener('change', async (event) => {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    if (window.confirm('把文件里的卡合并进现有卡池？已有的卡不会重复添加。')) socket.emit('importPool', { data, mode: 'merge' });
+  } catch {
+    showToast('这个文件读不出来，请选导出的 .json 备份文件。');
+  }
+});
+$('#reset-pool').addEventListener('click', () => {
+  if (window.confirm('把被删掉的默认卡补回来？你们自己加的卡不会受影响。')) socket.emit('resetPool');
+});
+
+/* ---------- 投稿 ---------- */
+$('#open-submit').addEventListener('click', () => {
+  $('#submit-dialog').hidden = false;
+  renderSubmitTiers();
+  setTimeout(() => $('#submit-text').focus(), 50);
+});
+function renderSubmitTiers() {
+  const row = $('#submit-tiers');
+  row.textContent = '';
+  for (const tier of [...TIERS_OF.task, ...TIERS_OF.penalty]) {
+    const meta = TIER_META[tier];
+    const chip = document.createElement('button');
+    chip.className = 'chip-btn';
+    chip.style.setProperty('--tier-bg', meta.bg);
+    chip.setAttribute('aria-pressed', String(tier === submitTier));
+    chip.textContent = `${meta.kind === 'task' ? '任务' : '惩罚'} · ${meta.label}`;
+    chip.addEventListener('click', () => { submitTier = tier; renderSubmitTiers(); });
+    row.append(chip);
+  }
 }
+$('#submit-card').addEventListener('click', () => {
+  const text = $('#submit-text').value.trim();
+  if (!text) return showToast('写点内容再投稿吧。');
+  socket.emit('submitCard', { tier: submitTier, text });
+});
 
 /* ---------- 道具 ---------- */
-
 function updateItemButtons() {
-  const ready = Boolean(state && state.players.length >= 2 && itemTarget);
-  const remaining = Math.max(0, itemCooldownUntil - Date.now());
-  const seconds = Math.ceil(remaining / 1000);
-  document.querySelectorAll('.item-button').forEach((button) => {
-    button.disabled = !ready || remaining > 0;
-    button.textContent = remaining > 0 ? `${button.dataset.label} ${seconds}s` : button.dataset.label;
-  });
+  const ready = Boolean(state && state.players.length === 2);
+  const cooling = Date.now() < itemCooldownUntil;
+  document.querySelectorAll('.item').forEach((button) => { button.disabled = !ready || cooling; });
 }
 
 function throwItem(item) {
-  if (!ITEM_META[item] || !state || !itemTarget || Date.now() < itemCooldownUntil) return;
+  if (!ITEM_META[item] || !state || state.players.length !== 2 || Date.now() < itemCooldownUntil) return;
   itemCooldownUntil = Date.now() + 2_000;
   updateItemButtons();
-  socket.emit('throwItem', { item, target: itemTarget });
+  socket.emit('throwItem', { item });
+}
+
+function playDiceSound() {
+  primeAudio();
+  if (!audioContext) return;
+  for (let i = 0; i < 5; i++) setTimeout(() => playNoise(.04, .07, 2400), i * 95 + Math.random() * 30);
+}
+
+function playFanfare(won) {
+  primeAudio();
+  if (!audioContext) return;
+  const notes = won ? [523, 659, 784, 1047] : [392, 349, 330];
+  notes.forEach((frequency, index) => setTimeout(() => playTone(frequency, .2, 'triangle', .055), index * 140));
 }
 
 function onItemThrown(event) {
   const meta = ITEM_META[event.item];
   if (!meta || !state) return;
-  const fromCard = document.querySelector(`#card-${event.fromColor}`);
-  const toCard = document.querySelector(`#card-${event.toColor}`);
-  const arrive = () => handleItemArrival(event, meta);
+  const isSender = event.fromSocketId === socket.id;
+  const senderIsMe = event.fromColor === state.myColor;
+  const fromCard = document.querySelector(senderIsMe ? '#seat-me' : '#seat-rival');
+  const toCard = document.querySelector(senderIsMe ? '#seat-rival' : '#seat-me');
+  const arrive = () => handleItemArrival(event, meta, isSender);
   if (!effectsEnabled) {
     arrive();
     return;
   }
   animateItemFlight(meta.icon, fromCard, toCard, event.item === 'slipper').then(arrive);
-}
-
-function handleItemArrival(event, meta) {
-  const iAmSender = event.fromColor === state.myColor;
-  const iAmTarget = event.toColor === state.myColor;
-  if (soundEnabled && (iAmSender || iAmTarget)) playItemSound(event.item);
-  if (iAmSender) {
-    showToast('命中！');
-    return;
-  }
-  if (!iAmTarget) return;
-  showToast(`${colorName(event.fromColor)}向你扔了一个${meta.name}`);
-  if (!effectsEnabled) return;
-  if (event.item === 'egg' || event.item === 'tomato') spawnSplatter(event.item);
-  else if (event.item === 'flower') spawnPetalRain();
-  else if (event.item === 'heart') spawnHeartRise();
-  else if (event.item === 'slipper') shakeScreen(false);
-  else if (event.item === 'bomb') {
-    spawnBombFlash();
-    shakeScreen(true);
-  }
 }
 
 function animateItemFlight(icon, fromCard, toCard, spins) {
@@ -726,14 +906,33 @@ function animateItemFlight(icon, fromCard, toCard, spins) {
       const dx = endX - startX;
       const dy = endY - startY;
       const rotation = spins ? '900deg' : '360deg';
-      const animationHandle = projectile.animate([
+      const animation = projectile.animate([
         { transform: 'translate(-50%, -50%) scale(.65) rotate(0deg)' },
         { transform: `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px)) scale(1.2) rotate(${rotation})` },
       ], { duration: 680, easing: 'cubic-bezier(.18,.72,.22,1)', fill: 'forwards' });
-      animationHandle.onfinish = finish;
+      animation.onfinish = finish;
     }
     setTimeout(finish, 900);
   });
+}
+
+function handleItemArrival(event, meta, isSender) {
+  if (soundEnabled) playItemSound(event.item);
+  if (isSender) {
+    showToast('命中！');
+    return;
+  }
+  showToast(`对手向你扔了一个${meta.name}`);
+  if (!effectsEnabled) return;
+
+  if (event.item === 'egg' || event.item === 'tomato') spawnSplatter(event.item);
+  else if (event.item === 'flower') spawnPetalRain();
+  else if (event.item === 'heart') spawnHeartRise();
+  else if (event.item === 'slipper') shakeScreen(false);
+  else if (event.item === 'bomb') {
+    spawnBombFlash();
+    shakeScreen(true);
+  }
 }
 
 function spawnSplatter(kind) {
@@ -827,43 +1026,6 @@ function primeAudio() {
     if (!audioContext) audioContext = new AudioContextClass();
     if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
   } catch { /* Web Audio 不可用时只跳过音效 */ }
-}
-
-function playDiceSound() {
-  primeAudio();
-  if (!audioContext) return;
-  for (let i = 0; i < 5; i++) setTimeout(() => playNoise(.04, .07, 2400), i * 95 + Math.random() * 30);
-}
-
-function playStepSound(kind) {
-  if (!audioContext) return;
-  if (kind === 'fly') {
-    const oscillator = audioContext.createOscillator();
-    const gain = audioContext.createGain();
-    const start = audioContext.currentTime;
-    oscillator.type = 'sine';
-    oscillator.frequency.setValueAtTime(380, start);
-    oscillator.frequency.exponentialRampToValueAtTime(1100, start + .45);
-    gain.gain.setValueAtTime(.05, start);
-    gain.gain.exponentialRampToValueAtTime(.001, start + .5);
-    oscillator.connect(gain); gain.connect(audioContext.destination);
-    oscillator.start(start); oscillator.stop(start + .5);
-  } else if (kind === 'jump') {
-    playTone(520, .1, 'triangle', .05);
-    setTimeout(() => playTone(780, .12, 'triangle', .045), 80);
-  } else if (kind === 'takeoff') {
-    playTone(330, .16, 'triangle', .05);
-    setTimeout(() => playTone(495, .16, 'triangle', .045), 90);
-  } else {
-    playTone(300 + Math.random() * 40, .05, 'triangle', .035);
-  }
-}
-
-function playCaptureSound() {
-  primeAudio();
-  if (!audioContext) return;
-  playNoise(.3, .14, 120);
-  playTone(90, .3, 'sawtooth', .06);
 }
 
 function playItemSound(item) {

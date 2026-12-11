@@ -2,110 +2,213 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f4eee4">
-  <title>飞行棋 · 在线对战</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#25224a">
+  <title>任务飞行棋</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=ZCOOL+KuaiLe&display=swap">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <main class="app-shell">
-    <section id="home" class="card home-card">
-      <div class="brand-mark" aria-hidden="true">✈&#xFE0E;</div>
-      <p class="eyebrow">AEROPLANE CHESS</p>
-      <h1>飞行棋</h1>
-      <p class="intro">2–4 人在线，掷骰子起飞，谁先把四架飞机送回终点谁赢。</p>
-      <button id="create-room" class="button button-primary">创建房间</button>
-      <div class="join-row">
-        <input id="room-code-input" inputmode="numeric" maxlength="4" placeholder="输入 4 位房间码" aria-label="房间码">
-        <button id="join-room" class="button button-secondary">加入房间</button>
+  <!-- 首页 -->
+  <main id="home" class="home">
+    <section class="home-hero">
+      <div class="hero-cards" aria-hidden="true">
+        <div class="mini-card mini-task"><span>任务</span><p>用念经的调子说出你今天吃了什么</p></div>
+        <div class="mini-card mini-penalty"><span>惩罚</span><p>接下来两轮，每句话结尾都要加"喵"</p></div>
+        <div class="mini-card mini-pass"><span>🛡️</span><p>免死金牌</p></div>
       </div>
-      <p id="home-error" class="error-message" role="alert"></p>
+      <h1 class="logo">任务飞行棋</h1>
+      <p class="tagline">开着语音，两个人轮流掷骰子。<br>踩到任务就做，没做到就抽惩罚卡。</p>
     </section>
 
-    <section id="game" class="game-layout" hidden>
-      <header class="game-header">
-        <button id="back-home" class="back-button" aria-label="返回首页">←</button>
-        <div>
-          <p class="eyebrow">AEROPLANE CHESS</p>
-          <h1>飞行棋</h1>
-        </div>
-        <div class="room-badge"><span>房间码</span><strong id="room-code">----</strong></div>
-      </header>
-      <div class="game-content">
-        <section class="board-panel card">
-          <div class="board-topline">
-            <span id="game-status" class="status-pill">正在连接…</span>
-            <span id="player-color" class="player-color"></span>
-          </div>
-          <div id="player-cards" class="player-cards fx-cards" aria-label="本局玩家"></div>
-          <canvas id="board" aria-label="飞行棋棋盘"></canvas>
-          <div class="board-footer">
-            <span>落在同色格向前跳 4 格</span>
-            <span class="footer-sep">·</span>
-            <span>✈&#xFE0E; 格沿虚线飞越</span>
-            <span class="footer-sep">·</span>
-            <span>撞到对手送它回机场</span>
-          </div>
-        </section>
-        <aside class="side-panel card">
-          <p class="eyebrow">MATCH</p>
-          <h2>对局信息</h2>
-          <div class="info-row"><span>当前回合</span><strong id="turn-label">等待开始</strong></div>
-          <div class="info-row"><span>房间人数</span><strong id="player-count">1 / 4</strong></div>
-          <p id="side-hint" class="side-hint">把房间码分享给朋友，2–4 人到齐后由房主开始游戏。</p>
-
-          <section id="dice-panel" class="dice-panel" hidden>
-            <div id="dice" class="dice" data-value="1" aria-live="polite" aria-label="骰子">
-              <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
-            </div>
-            <button id="roll-dice" class="button button-primary" disabled>掷骰子</button>
-          </section>
-          <button id="start-game" class="button button-primary lobby-button" hidden>开始游戏</button>
-
-          <section class="move-list-panel" aria-label="对局动态">
-            <p class="item-heading">对局动态</p>
-            <ul id="event-log" class="event-log"></ul>
-          </section>
-          <section id="item-toolbar" class="item-toolbar" aria-label="互扔道具">
-            <button id="item-fold" class="item-fold" aria-expanded="false">🎒 道具</button>
-            <div class="item-controls">
-              <p class="item-heading">扔个道具 <span id="item-target" class="item-target"></span></p>
-              <div class="item-buttons">
-                <button class="item-button" data-item="egg" data-label="🥚 鸡蛋" disabled>🥚 鸡蛋</button>
-                <button class="item-button" data-item="tomato" data-label="🍅 番茄" disabled>🍅 番茄</button>
-                <button class="item-button" data-item="flower" data-label="🌹 鲜花" disabled>🌹 鲜花</button>
-                <button class="item-button" data-item="heart" data-label="❤️ 爱心" disabled>❤️ 爱心</button>
-                <button class="item-button" data-item="slipper" data-label="🩴 拖鞋" disabled>🩴 拖鞋</button>
-                <button class="item-button" data-item="bomb" data-label="💣 炸弹" disabled>💣 炸弹</button>
-              </div>
-              <div class="item-toggles">
-                <button id="effects-toggle" class="toggle-button" aria-pressed="true"><span class="toggle-indicator"></span>特效</button>
-                <button id="sound-toggle" class="toggle-button" aria-pressed="true"><span class="toggle-indicator"></span>音效</button>
-              </div>
-            </div>
-          </section>
-          <div id="live-actions" class="action-buttons" hidden>
-            <button id="resign" class="button button-danger">认输退出本局</button>
-          </div>
-          <button id="rematch" class="button button-primary" hidden>再来一局</button>
-          <p id="rematch-status" class="rematch-status"></p>
-        </aside>
+    <section class="home-panel" aria-label="进入游戏">
+      <label class="field-label" for="name-input">你的昵称</label>
+      <input id="name-input" class="text-input" maxlength="10" placeholder="对方会看到这个名字" autocomplete="nickname">
+      <p class="field-label">选个头像</p>
+      <div id="avatar-grid" class="avatar-grid" role="radiogroup" aria-label="头像"></div>
+      <button id="create-room" class="btn btn-primary btn-big">创建房间</button>
+      <div class="join-row">
+        <input id="room-code-input" class="text-input code-input" inputmode="numeric" maxlength="4" placeholder="4 位房间码" aria-label="房间码">
+        <button id="join-room" class="btn btn-ghost">加入</button>
       </div>
-
-      <div id="result-dialog" class="dialog-backdrop" hidden>
-        <section class="dialog-card result-card" role="dialog" aria-modal="true" aria-labelledby="result-title">
-          <div id="result-mark" class="result-mark" aria-hidden="true"></div>
-          <h2 id="result-title">对局结束</h2>
-          <p id="result-description"></p>
-          <button id="close-result" class="button button-primary dialog-wide">查看棋盘</button>
-        </section>
-      </div>
+      <p id="home-error" class="error-text" role="alert"></p>
     </section>
   </main>
+
+  <!-- 游戏页 -->
+  <div id="game" class="game" hidden>
+    <header class="topbar">
+      <button id="back-home" class="icon-btn" aria-label="离开房间" title="离开房间">←</button>
+      <span class="topbar-logo">任务飞行棋</span>
+      <button id="room-chip" class="room-chip" title="点击复制房间码">房间 <strong id="room-code">----</strong></button>
+      <div class="topbar-tools">
+        <button id="sound-toggle" class="icon-btn" aria-pressed="true" title="音效">🔊</button>
+        <button id="effects-toggle" class="icon-btn" aria-pressed="true" title="特效">✨</button>
+      </div>
+    </header>
+
+    <section class="versus" aria-label="玩家">
+      <div id="seat-me" class="seat"></div>
+      <div class="versus-mid"><span id="turn-arrow" class="turn-arrow"></span></div>
+      <div id="seat-rival" class="seat seat-rival"></div>
+    </section>
+
+    <div class="table">
+      <!-- 左：准备阶段 / 棋盘 -->
+      <section class="stage">
+        <div id="lobby" class="lobby">
+          <h2 class="stage-title">准备阶段</h2>
+          <p class="stage-sub">选好这局要抽哪几种卡。卡池是你们俩共用的，加的卡会一直保存。</p>
+          <div class="tier-group">
+            <h3>任务卡</h3>
+            <div id="task-tiers" class="tier-row"></div>
+          </div>
+          <div class="tier-group">
+            <h3>惩罚卡 <small>没做到任务时抽一张</small></h3>
+            <div id="penalty-tiers" class="tier-row"></div>
+          </div>
+          <div class="lobby-actions">
+            <button id="open-pool" class="btn btn-ghost">🗂️ 管理卡池</button>
+            <button id="start-game" class="btn btn-primary btn-big">开始游戏</button>
+          </div>
+          <ul class="howto">
+            <li><b>任务格</b>抽一张任务卡，做完由对方判定</li>
+            <li><b>没做到</b>抽一张惩罚卡，每局有一次免死金牌</li>
+            <li><b>彩色格</b>前进、后退、再掷一次、暂停、交换位置</li>
+            <li><b>先到终点</b>的人获胜，点数多了也算到达</li>
+          </ul>
+        </div>
+
+        <div id="board-zone" class="board-zone" hidden>
+          <div id="board" class="board">
+            <svg id="road" class="road" aria-hidden="true"></svg>
+            <div id="tiles" class="tiles"></div>
+            <div id="tokens" class="tokens-layer"></div>
+          </div>
+
+          <!-- 抽到的卡：盖在棋盘上，不挡聊天 -->
+          <div id="card-stage" class="card-stage" hidden>
+            <div id="flip-card" class="flip-card">
+              <div class="flip-inner">
+                <div class="card-back"><span>?</span></div>
+                <div id="card-face" class="card-face">
+                  <div class="card-head"><span id="card-kind">任务</span><span id="card-tier"></span></div>
+                  <p id="card-text" class="card-text"></p>
+                  <p id="card-owner" class="card-owner"></p>
+                </div>
+              </div>
+            </div>
+            <p id="card-hint" class="card-hint"></p>
+            <div id="card-actions" class="card-actions"></div>
+          </div>
+
+          <div id="result-stage" class="card-stage result-stage" hidden>
+            <div class="result-box">
+              <div id="result-mark" class="result-mark"></div>
+              <h2 id="result-title"></h2>
+              <p id="result-desc"></p>
+              <div class="result-actions">
+                <button id="rematch" class="btn btn-primary">再来一局</button>
+                <button id="to-lobby" class="btn btn-ghost">回准备阶段</button>
+              </div>
+              <p id="rematch-status" class="small-note"></p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右：操作台 + 动态聊天 -->
+      <aside class="console">
+        <div id="dice-dock" class="dice-dock" hidden>
+          <div id="dice" class="dice" data-value="1" aria-label="骰子">
+            <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+          </div>
+          <div class="dock-copy">
+            <p id="turn-text" class="turn-text">等待开始</p>
+            <button id="roll-dice" class="btn btn-primary" disabled>掷骰子</button>
+          </div>
+        </div>
+
+        <section class="feed-box" aria-label="动态与聊天">
+          <ol id="feed" class="feed"></ol>
+          <form id="chat-form" class="composer">
+            <input id="chat-input" class="text-input" maxlength="200" placeholder="说点什么，真心话也可以打在这里" autocomplete="off">
+            <button class="btn btn-primary btn-send" type="submit">发送</button>
+          </form>
+          <div class="feed-tools">
+            <button id="open-submit" class="chip-btn">✍️ 投稿新卡</button>
+            <div class="items" role="group" aria-label="扔道具">
+              <button class="item" data-item="egg" title="扔鸡蛋">🥚</button>
+              <button class="item" data-item="tomato" title="扔番茄">🍅</button>
+              <button class="item" data-item="flower" title="送鲜花">🌹</button>
+              <button class="item" data-item="heart" title="送爱心">❤️</button>
+              <button class="item" data-item="slipper" title="扔拖鞋">🩴</button>
+              <button class="item" data-item="bomb" title="扔炸弹">💣</button>
+            </div>
+          </div>
+          <button id="resign" class="link-btn" hidden>认输</button>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <!-- 卡池管理 -->
+  <div id="pool-dialog" class="overlay" hidden>
+    <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="pool-title">
+      <header class="sheet-head">
+        <h2 id="pool-title">卡池</h2>
+        <button class="icon-btn" data-close="pool-dialog" aria-label="关闭">✕</button>
+      </header>
+      <div class="tabs" role="tablist">
+        <button class="tab is-on" data-tab="task" role="tab">任务卡</button>
+        <button class="tab" data-tab="penalty" role="tab">惩罚卡</button>
+        <button class="tab" data-tab="words" role="tab">模板词库</button>
+      </div>
+      <div id="pool-cards" class="pool-pane">
+        <div id="pool-filter" class="filter-row"></div>
+        <form id="add-card-form" class="add-row">
+          <select id="add-tier" class="select" aria-label="档位"></select>
+          <input id="add-text" class="text-input" maxlength="80" placeholder="新卡片内容，可以用 {语气} 这样的模板词">
+          <button class="btn btn-primary" type="submit">添加</button>
+        </form>
+        <ul id="card-list" class="card-list"></ul>
+      </div>
+      <div id="pool-words" class="pool-pane" hidden>
+        <p class="small-note">卡面里写 {词库名}，抽到时会随机换成下面的某个词。每个词库用空格或逗号分隔。</p>
+        <div id="word-list" class="word-list"></div>
+        <form id="add-word-form" class="add-row">
+          <input id="new-word-key" class="text-input key-input" maxlength="8" placeholder="新词库名">
+          <input id="new-word-values" class="text-input" placeholder="词 1，词 2，词 3">
+          <button class="btn btn-primary" type="submit">新建</button>
+        </form>
+      </div>
+      <footer class="sheet-foot">
+        <button id="export-pool" class="chip-btn">⬇️ 导出备份</button>
+        <label class="chip-btn file-btn">⬆️ 导入<input id="import-file" type="file" accept=".json,application/json" hidden></label>
+        <button id="reset-pool" class="chip-btn">↺ 补回默认卡</button>
+        <span id="pool-count" class="small-note"></span>
+      </footer>
+    </section>
+  </div>
+
+  <!-- 投稿 -->
+  <div id="submit-dialog" class="overlay" hidden>
+    <section class="sheet sheet-small" role="dialog" aria-modal="true" aria-labelledby="submit-title">
+      <header class="sheet-head">
+        <h2 id="submit-title">投稿一张新卡</h2>
+        <button class="icon-btn" data-close="submit-dialog" aria-label="关闭">✕</button>
+      </header>
+      <p class="small-note">会马上洗进牌堆，对方看不到内容，抽到才揭晓。</p>
+      <div id="submit-tiers" class="tier-pick"></div>
+      <textarea id="submit-text" class="text-input submit-text" maxlength="80" rows="3" placeholder="比如：用三种方言说&quot;我输了&quot;"></textarea>
+      <button id="submit-card" class="btn btn-primary btn-big">投进牌堆</button>
+    </section>
+  </div>
+
   <div id="effects-layer" aria-hidden="true"></div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/socket.io/socket.io.js"></script>
-  <script src="/board.js"></script>
   <script src="/client.js"></script>
 </body>
 </html>
