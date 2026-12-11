@@ -16,38 +16,23 @@ const TIER_META = {
   heavy: { kind: 'penalty', label: '狠一点', bg: '#f0456a', edge: '#c42a4e' },
 };
 const TIERS_OF = { task: ['normal', 'deep'], penalty: ['light', 'medium', 'heavy'] };
-const SQUARE_INFO = {
-  start: () => ['🚩', '起点'],
-  finish: () => ['🏁', '终点'],
-  task: () => ['任', ''],
-  forward: (square) => ['⏩', `前进${square.value}`],
-  back: (square) => ['⏪', `后退${square.value}`],
-  again: () => ['🎲', '再掷'],
-  pause: () => ['⏸', '暂停'],
-  swap: () => ['🔄', '换位'],
-};
-const LANDING_TOAST = {
-  forward: (square) => `⏩ 前进 ${square.value} 格！`,
-  back: (square) => `⏪ 后退 ${square.value} 格`,
-  again: () => '🎲 再掷一次！',
-  pause: () => '⏸ 暂停一回合',
-  swap: () => '🔄 交换位置！',
-};
 const STEP_MS = 190;
 const ITEM_META = {
   egg: { icon: '🥚', name: '鸡蛋' },
   tomato: { icon: '🍅', name: '番茄' },
   flower: { icon: '🌹', name: '鲜花' },
   heart: { icon: '❤️', name: '爱心' },
-  slipper: { icon: '🩴', name: '拖鞋' },
+  slipper: { icon: '👟', name: '鞋子' },
   bomb: { icon: '💣', name: '炸弹' },
 };
 
 let state = null;
+let toastTimer = null;
 let pool = { cards: [], words: {} };
 let display = null;
-let busyUntil = 0;
-let moveAnimating = false;
+let diceRollingUntil = 0;
+let animGen = 0;
+let animating = false;
 let timers = [];
 let lastDiceSeq = null;
 let lastMoveSeq = null;
@@ -155,6 +140,10 @@ $('#roll-dice').addEventListener('click', () => {
   socket.emit('rollDice');
 });
 $('#rematch').addEventListener('click', () => socket.emit('rematch'));
+$('#duel-roll').addEventListener('click', () => {
+  if (soundEnabled) { primeAudio(); playDiceSound(); }
+  socket.emit('duelRoll');
+});
 $('#to-lobby').addEventListener('click', () => socket.emit('backToLobby'));
 $('#resign').addEventListener('click', () => { if (window.confirm('确定认输吗？')) socket.emit('resign'); });
 $('#chat-form').addEventListener('submit', (event) => {
@@ -171,11 +160,15 @@ document.querySelectorAll('.overlay').forEach((overlay) => overlay.addEventListe
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') document.querySelectorAll('.overlay').forEach((overlay) => { overlay.hidden = true; });
 });
-window.addEventListener('resize', () => scheduleLayout());
+window.addEventListener('resize', () => placeTokens(0));
+if ('ResizeObserver' in window) new ResizeObserver(() => placeTokens(0)).observe(document.querySelector('#map'));
 window.matchMedia('(max-width: 760px)').addEventListener('change', () => { builtBoardKey = null; render(); });
 setInterval(updateItemButtons, 150);
+setInterval(() => {
+  if (state && state.phase === 'playing' && !isBusy() && $('#roll-dice').textContent === '…') render();
+}, 500);
 
-const isBusy = () => Date.now() < busyUntil;
+const isBusy = () => animating || Date.now() < diceRollingUntil;
 const other = (color) => (color === 'r' ? 'b' : 'r');
 const playerOf = (color) => state?.players.find((player) => player.color === color);
 const nameOf = (color) => playerOf(color)?.name || (color === 'r' ? '红方' : '蓝方');
@@ -203,21 +196,22 @@ socket.on('roomState', (next) => {
   let delay = 0;
   if (state.dice && state.dice.seq !== lastDiceSeq) {
     lastDiceSeq = state.dice.seq;
-    rollDiceAnimation(state.dice.value);
+    rollDiceAnimation(state.dice);
     delay = 640;
   } else if (state.dice) {
-    setDiceFace(state.dice.value);
+    setDiceFace(state.dice);
   }
   if (state.lastMove && state.lastMove.seq !== lastMoveSeq) {
     lastMoveSeq = state.lastMove.seq;
-    playMove(state.lastMove, delay);
+    playMoves(state.lastMove, delay);
   } else if (!isBusy() && state.positions) {
     display = { ...state.positions };
   }
   render();
   if (state.phase === 'over' && announcedGame !== `${state.code}:${state.gameNumber}`) {
     announcedGame = `${state.code}:${state.gameNumber}`;
-    if (soundEnabled) setTimeout(() => playFanfare(state.result?.winner === state.myColor), Math.max(0, busyUntil - Date.now()));
+    const waitForCalm = () => (isBusy() ? setTimeout(waitForCalm, 200) : soundEnabled && playFanfare(state.result?.winner === state.myColor));
+    waitForCalm();
   }
 });
 
@@ -253,6 +247,7 @@ function render() {
     renderBoard();
     renderDock();
     renderCard();
+    renderDuel();
     renderResult();
   }
   renderFeed();
@@ -281,12 +276,17 @@ function renderSeats() {
     else if (state.phase === 'lobby') meta.textContent = player.isHost ? '房主' : '已就位';
     else {
       const position = display ? display[color] : 0;
-      meta.textContent = `第 ${position} 格${state.paused?.[color] ? ' · 暂停中' : ''}`;
+      meta.textContent = `第 ${position} / ${state.finish} 格${state.paused?.[color] ? ' · 暂停中' : ''}`;
+      const passes = state.freePass?.[color] || 0;
       const pass = document.createElement('span');
-      pass.className = `pass-badge${state.freePass?.[color] > 0 ? '' : ' used'}`;
-      pass.textContent = ' 🛡️';
-      pass.title = state.freePass?.[color] > 0 ? '免死金牌还在' : '免死金牌已用掉';
-      meta.append(pass);
+      pass.className = `chip-mini${passes ? '' : ' pass-badge used'}`;
+      pass.textContent = `金牌 ×${passes}`;
+      pass.title = '免死金牌：可以免掉一次惩罚';
+      const bag = document.createElement('span');
+      bag.className = 'chip-mini';
+      bag.textContent = `道具 ${state.items?.[color]?.length || 0}`;
+      bag.title = (state.items?.[color] || []).map((item) => ITEM_INFO[item].name).join('、') || '背包是空的';
+      meta.append(pass, bag);
     }
     info.append(name, meta);
     element.append(avatar, info);
@@ -298,7 +298,28 @@ function renderSeats() {
   else arrow.textContent = '对';
 }
 
+const LENGTH_LABELS = { 48: '约 15 分钟', 72: '约 25 分钟', 100: '约 35 分钟' };
 function renderLobby() {
+  const lengthRow = $('#length-row');
+  lengthRow.textContent = '';
+  for (const length of [48, 72, 100]) {
+    const on = state.length === length;
+    const button = document.createElement('button');
+    button.className = 'tier-toggle';
+    button.style.setProperty('--tier-bg', '#3c86d8');
+    button.style.setProperty('--tier-edge', '#1f5ca3');
+    button.setAttribute('aria-pressed', String(on));
+    const tick = document.createElement('span');
+    tick.className = 'tick';
+    tick.textContent = on ? '✓' : '';
+    const label = document.createElement('span');
+    label.textContent = `${length} 格`;
+    const note = document.createElement('small');
+    note.textContent = LENGTH_LABELS[length];
+    button.append(tick, label, note);
+    button.addEventListener('click', () => { if (!on) socket.emit('setLength', { length }); });
+    lengthRow.append(button);
+  }
   for (const kind of ['task', 'penalty']) {
     const row = $(kind === 'task' ? '#task-tiers' : '#penalty-tiers');
     row.textContent = '';
@@ -327,38 +348,264 @@ function renderLobby() {
   $('#start-game').textContent = ready ? '开始游戏' : '等对方加入后开始';
 }
 
-/* ---------- 棋盘 ---------- */
-const boardCols = () => (window.matchMedia('(max-width: 760px)').matches ? 6 : 8);
+/* ---------- 图标：自己画的 SVG，不依赖系统 emoji ---------- */
+const ICONS = {
+  card: '<rect x="6" y="3" width="12" height="18" rx="2.5"/><path d="M9 8h6M9 12h6M9 16h3"/>',
+  leaf: '<path d="M5 19c0-8 5-13 14-14-1 9-6 14-14 14z"/><path d="M5 19l7-7"/>',
+  chest: '<rect x="3" y="9" width="18" height="11" rx="2"/><path d="M3 9c0-3 2-5 5-5h8c3 0 5 2 5 5M3 13h18"/><rect x="10.5" y="11.5" width="3" height="4" rx="1"/>',
+  swords: '<path d="M4 4l11 11M20 4L9 15M13 17l4-4M7 13l4 4M15 15l4 4M9 15l-4 4"/>',
+  dice: '<rect x="4" y="4" width="16" height="16" rx="3.5"/><circle cx="9" cy="9" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="15" cy="15" r="1.3" fill="currentColor"/>',
+  pause: '<path d="M9 6v12M15 6v12"/>',
+  swap: '<path d="M5 8h13l-3-3M19 16H6l3 3"/>',
+  ladder: '<path d="M8 3v18M16 3v18M8 7h8M8 12h8M8 17h8"/>',
+  slide: '<path d="M5 4c0 8 4 12 14 15"/><path d="M14 19h5v-5"/>',
+  flag: '<path d="M6 21V4M6 4h11l-2.5 4L17 12H6"/>',
+  shield: '<path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/>',
+  bolt: '<path d="M13 3L5 14h6l-1 7 8-11h-6z"/>',
+  hourglass: '<path d="M7 3h10M7 21h10M8 3c0 5 8 6 8 9s-8 4-8 9M16 3c0 5-8 6-8 9s8 4 8 9"/>',
+  target: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="1" fill="currentColor"/>',
+  dice2: '<rect x="3" y="8" width="11" height="11" rx="2.5"/><rect x="10" y="4" width="11" height="11" rx="2.5"/><circle cx="8.5" cy="13.5" r="1.1" fill="currentColor"/><circle cx="15.5" cy="9.5" r="1.1" fill="currentColor"/>',
+  question: '<path d="M9 9a3 3 0 1 1 4 2.8c-.8.4-1 1-1 1.7V15"/><circle cx="12" cy="18.5" r="1" fill="currentColor"/>',
+};
+const svgIcon = (name, color) => `<svg viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:${color}">${ICONS[name]}</svg>`;
+
+const ITEM_INFO = {
+  dice2: { name: '双骰', desc: '下次掷两颗骰子，取大的', icon: 'dice2' },
+  boost: { name: '加速', desc: '下次掷骰点数 +3', icon: 'bolt' },
+  shield: { name: '护盾', desc: '自动挡掉下一次后退、滑梯或命运坏事', icon: 'shield' },
+  slow: { name: '减速', desc: '对方下回合点数减半', icon: 'hourglass' },
+  aim: { name: '点将', desc: '对方下一张任务卡必须是走心真心话', icon: 'target' },
+  swapper: { name: '换位符', desc: '和对方交换位置', icon: 'swap' },
+};
+
+const STONE = {
+  start: { fill: '#fffaf0', rim: '#8a6a3b', icon: 'flag', ink: '#d9483b', label: '起点' },
+  finish: { fill: '#ffc83d', rim: '#9a6b00', icon: 'flag', ink: '#5a3b00', label: '终点' },
+  task: { fill: '#fff3dc', rim: '#b98a4e', icon: 'card', ink: '#e26a1c', label: '任务' },
+  empty: { fill: '#e4f3cf', rim: '#6fa54a', icon: 'leaf', ink: '#4f8a2c', label: '安全空地' },
+  fate: { fill: '#8e6bd8', rim: '#5a3f9e', icon: 'question', ink: '#ffffff', label: '命运' },
+  chest: { fill: '#f2b632', rim: '#9a6b00', icon: 'chest', ink: '#5a3b00', label: '宝箱' },
+  duel: { fill: '#e8553e', rim: '#9c2b1b', icon: 'swords', ink: '#ffffff', label: '对决' },
+  forward: { fill: '#37b37e', rim: '#1d7a52', text: (s) => `+${s.value}`, ink: '#ffffff', label: '前进' },
+  back: { fill: '#e0475f', rim: '#9c2236', text: (s) => `−${s.value}`, ink: '#ffffff', label: '后退' },
+  again: { fill: '#3c86d8', rim: '#1f5ca3', icon: 'dice', ink: '#ffffff', label: '再掷一次' },
+  pause: { fill: '#8a62d1', rim: '#5a3a99', icon: 'pause', ink: '#ffffff', label: '暂停一回合' },
+  swap: { fill: '#e0912a', rim: '#9a5c0c', icon: 'swap', ink: '#ffffff', label: '交换位置' },
+  ladder: { fill: '#2fb5a8', rim: '#16786f', icon: 'ladder', ink: '#ffffff', label: '梯子' },
+  slide: { fill: '#e86fae', rim: '#a63a74', icon: 'slide', ink: '#ffffff', label: '滑梯' },
+};
+const LEGEND_ORDER = ['task', 'empty', 'fate', 'chest', 'duel', 'forward', 'back', 'again', 'pause', 'swap', 'ladder', 'slide'];
+
+function squareTitle(square, index) {
+  const label = STONE[square.type].label;
+  if (square.type === 'forward' || square.type === 'back') return `第 ${index} 格：${label} ${square.value} 格`;
+  if (square.type === 'ladder') return `第 ${index} 格：梯子，爬到第 ${square.to} 格`;
+  if (square.type === 'slide') return `第 ${index} 格：滑梯，滑回第 ${square.to} 格`;
+  return `第 ${index} 格：${label}`;
+}
+
+/* ---------- 地图布局 ---------- */
+const MAP_W = 1000;
+function seeded(seed) {
+  let s = seed >>> 0 || 1;
+  return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+}
+const hashText = (text) => [...text].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7);
+
+let layout = null;
+function computeLayout() {
+  const N = state.board.length;
+  const mobile = window.matchMedia('(max-width: 760px)').matches;
+  const K = mobile ? (N <= 48 ? 6 : 7) : (N <= 48 ? 8 : N <= 72 ? 9 : 10);
+  const mx = 78; const my = 90;
+  const sx = (MAP_W - 2 * mx) / (K - 1);
+  const sy = sx * 1.1;
+  const R = Math.ceil(N / K);
+  const H = Math.round(2 * my + (R - 1) * sy);
+  const rng = seeded(hashText(`${state.code}:${state.gameNumber}`));
+  const pts = [];
+  for (let i = 0; i < N; i++) {
+    const row = Math.floor(i / K);
+    const c = i % K;
+    const col = row % 2 === 0 ? c : K - 1 - c;
+    const wobble = i === 0 || i === N - 1 ? 0 : 1;
+    pts.push([mx + col * sx + (rng() - .5) * sx * .24 * wobble, H - my - row * sy + (rng() - .5) * sy * .26 * wobble]);
+  }
+  return { N, K, R, H, sx, sy, r: sx * .3, pts, seed: hashText(`${state.code}:${state.gameNumber}:scene`) };
+}
+
+function smoothPath(pts) {
+  let d = `M${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i - 1] || pts[i]; const p1 = pts[i]; const p2 = pts[i + 1]; const p3 = pts[i + 2] || p2;
+    const c1 = [p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6];
+    const c2 = [p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6];
+    d += ` C${c1[0].toFixed(1)} ${c1[1].toFixed(1)} ${c2[0].toFixed(1)} ${c2[1].toFixed(1)} ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
+  }
+  return d;
+}
+
+function stoneSvg(square, index, x, y, r) {
+  const style = STONE[square.type];
+  const big = square.type === 'finish' ? 1.3 : square.type === 'start' ? 1.12 : 1;
+  const rr = r * big;
+  let inner;
+  if (style.text) {
+    inner = `<text x="${x}" y="${y + rr * .32}" text-anchor="middle" font-size="${rr * .95}" font-weight="800" fill="${style.ink}">${style.text(square)}</text>`;
+  } else {
+    const s = rr * 1.15;
+    inner = `<g transform="translate(${x - s / 2} ${y - s / 2}) scale(${s / 24})" fill="none" stroke="${style.ink}" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" style="color:${style.ink}">${ICONS[style.icon]}</g>`;
+  }
+  return `<g class="stone" id="stone-${index}"><title>${squareTitle(square, index)}</title>`
+    + `<ellipse cx="${x}" cy="${y + rr * .3}" rx="${rr * 1.02}" ry="${rr * .78}" fill="rgba(25,50,15,.28)"/>`
+    + `<circle cx="${x}" cy="${y}" r="${rr}" fill="${style.fill}" stroke="${style.rim}" stroke-width="${rr * .14}"/>`
+    + `<circle cx="${x - rr * .3}" cy="${y - rr * .35}" r="${rr * .28}" fill="rgba(255,255,255,.22)"/>`
+    + inner
+    + `<text x="${x}" y="${y + rr + 17}" text-anchor="middle" font-size="15" font-weight="700" fill="rgba(25,55,15,.55)">${index}</text></g>`;
+}
+
+function buildMap() {
+  layout = computeLayout();
+  const { N, K, R, H, sx, sy, r, pts } = layout;
+  const rng = seeded(layout.seed);
+  const svg = $('#map-svg');
+  svg.setAttribute('viewBox', `0 0 ${MAP_W} ${H}`);
+  const parts = [];
+  // 草地
+  parts.push(`<rect width="${MAP_W}" height="${H}" fill="#7cc35e"/>`);
+  for (let i = 0; i < 18 + R * 2; i++) {
+    parts.push(`<ellipse cx="${rng() * MAP_W}" cy="${rng() * H}" rx="${60 + rng() * 120}" ry="${30 + rng() * 60}" fill="${rng() < .5 ? '#8bcf6b' : '#71b955'}" opacity=".7"/>`);
+  }
+  // 小河：横穿地图，小路从桥上过
+  const rivers = R >= 6 ? [Math.floor(R / 3) - 1, Math.floor((2 * R) / 3) - 1] : [Math.floor(R / 2) - 1];
+  const bands = [];
+  for (const row of rivers) {
+    if (row < 0 || row >= R - 1) continue;
+    const yMid = H - 90 - (row + .5) * sy;
+    const w = sy * .3;
+    bands.push([yMid - w, yMid + w]);
+    let d = `M-20 ${yMid}`;
+    for (let x = 0; x <= MAP_W + 40; x += 80) d += ` Q${x + 40} ${yMid + (rng() - .5) * 30} ${x + 80} ${yMid}`;
+    parts.push(`<path d="${d}" stroke="#4d9fd8" stroke-width="${w * 2}" fill="none" stroke-linecap="round"/>`);
+    parts.push(`<path d="${d}" stroke="#7fc0ec" stroke-width="${w * 1.1}" fill="none" opacity=".7"/>`);
+    parts.push(`<path d="${d}" stroke="#d7efff" stroke-width="3" fill="none" stroke-dasharray="14 26" opacity=".8"/>`);
+    // 桥：行末的转弯处跨过河
+    const endIndex = Math.min(N - 1, (row + 1) * K - 1);
+    const bx = (pts[endIndex][0] + pts[Math.min(N - 1, endIndex + 1)][0]) / 2;
+    parts.push(`<rect x="${bx - sx * .34}" y="${yMid - w - 10}" width="${sx * .68}" height="${w * 2 + 20}" rx="6" fill="#a8743f" stroke="#6e4823" stroke-width="4"/>`);
+    for (let k = 1; k < 5; k++) parts.push(`<path d="M${bx - sx * .34} ${yMid - w - 10 + (k * (w * 2 + 20)) / 5}h${sx * .68}" stroke="#6e4823" stroke-width="2.5"/>`);
+  }
+  // 小路
+  const road = smoothPath(pts);
+  parts.push(`<path d="${road}" fill="none" stroke="#c9a26a" stroke-width="${r * 1.9}" stroke-linecap="round" stroke-linejoin="round"/>`);
+  parts.push(`<path d="${road}" fill="none" stroke="#ead1a0" stroke-width="${r * 1.55}" stroke-linecap="round" stroke-linejoin="round"/>`);
+  parts.push(`<path d="${road}" fill="none" stroke="#d8b982" stroke-width="3" stroke-dasharray="3 16" stroke-linecap="round"/>`);
+  // 树和花：离小路和小河远一点
+  const farFromRoad = (x, y, gap) => pts.every(([px, py]) => Math.hypot(px - x, py - y) > gap) && bands.every(([a, b]) => y < a - 20 || y > b + 20);
+  for (let i = 0; i < 40 + R * 10; i++) {
+    const x = rng() * MAP_W; const y = rng() * H;
+    if (!farFromRoad(x, y, sx * .66)) continue;
+    const kind = rng();
+    if (kind < .55) {
+      const s = 16 + rng() * 16;
+      parts.push(`<ellipse cx="${x}" cy="${y + s * .8}" rx="${s * .9}" ry="${s * .35}" fill="rgba(25,50,15,.25)"/>`
+        + `<circle cx="${x}" cy="${y}" r="${s}" fill="#3d8f45"/><circle cx="${x - s * .3}" cy="${y - s * .3}" r="${s * .55}" fill="#56aa55"/>`);
+    } else if (kind < .8) {
+      const color = ['#ffd84d', '#ff9ec7', '#ffffff', '#ffb35c'][Math.floor(rng() * 4)];
+      for (let k = 0; k < 4; k++) parts.push(`<circle cx="${x + (rng() - .5) * 26}" cy="${y + (rng() - .5) * 18}" r="${3 + rng() * 2}" fill="${color}"/>`);
+    } else {
+      parts.push(`<ellipse cx="${x}" cy="${y}" rx="${10 + rng() * 10}" ry="${6 + rng() * 5}" fill="#9aa39a"/><ellipse cx="${x - 3}" cy="${y - 3}" rx="${5 + rng() * 4}" ry="${3 + rng() * 2}" fill="#c3c9c1"/>`);
+    }
+  }
+  // 滑梯和梯子（画在格子下面）
+  state.board.forEach((square, index) => {
+    if (square.type !== 'slide') return;
+    const [x1, y1] = pts[index]; const [x2, y2] = pts[square.to];
+    const len = Math.hypot(x2 - x1, y2 - y1); const nx = -(y2 - y1) / len; const ny = (x2 - x1) / len;
+    const cx = (x1 + x2) / 2 + nx * len * .28; const cy = (y1 + y2) / 2 + ny * len * .28;
+    const d = `M${x1} ${y1} Q${cx} ${cy} ${x2} ${y2}`;
+    parts.push(`<path d="${d}" fill="none" stroke="#a63a74" stroke-width="${r * .95}" stroke-linecap="round" opacity=".95"/>`
+      + `<path d="${d}" fill="none" stroke="#f28cc4" stroke-width="${r * .62}" stroke-linecap="round"/>`
+      + `<path d="${d}" fill="none" stroke="#ffe0f0" stroke-width="4" stroke-linecap="round" stroke-dasharray="1 0"/>`);
+  });
+  state.board.forEach((square, index) => {
+    if (square.type !== 'ladder') return;
+    const [x1, y1] = pts[index]; const [x2, y2] = pts[square.to];
+    const len = Math.hypot(x2 - x1, y2 - y1); const ux = (x2 - x1) / len; const uy = (y2 - y1) / len; const nx = -uy; const ny = ux;
+    const off = r * .5;
+    for (const sgn of [-1, 1]) {
+      const d = `M${x1 + nx * off * sgn} ${y1 + ny * off * sgn} L${x2 + nx * off * sgn} ${y2 + ny * off * sgn}`;
+      parts.push(`<path d="${d}" stroke="#6e4823" stroke-width="10" stroke-linecap="round"/><path d="${d}" stroke="#c98d4f" stroke-width="5" stroke-linecap="round"/>`);
+    }
+    for (let t = r * 1.1; t < len - r * .9; t += 30) {
+      const px = x1 + ux * t; const py = y1 + uy * t;
+      parts.push(`<path d="M${px - nx * off} ${py - ny * off} L${px + nx * off} ${py + ny * off}" stroke="#6e4823" stroke-width="6" stroke-linecap="round"/>`);
+    }
+  });
+  // 格子
+  state.board.forEach((square, index) => parts.push(stoneSvg(square, index, pts[index][0], pts[index][1], r)));
+  svg.innerHTML = parts.join('');
+  renderLegend();
+}
+
+function renderLegend() {
+  const legend = $('#legend');
+  legend.textContent = '';
+  for (const type of LEGEND_ORDER) {
+    const style = STONE[type];
+    const item = document.createElement('span');
+    const inner = style.text
+      ? `<text x="12" y="16" text-anchor="middle" font-size="11" font-weight="800" fill="${style.ink}">${type === 'forward' ? '+' : '−'}</text>`
+      : `<g transform="translate(5 5) scale(.58)" fill="none" stroke="${style.ink}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" style="color:${style.ink}">${ICONS[style.icon]}</g>`;
+    item.innerHTML = `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10.5" fill="${style.fill}" stroke="${style.rim}" stroke-width="2"/>${inner}</svg>`;
+    item.append(style.label);
+    legend.append(item);
+  }
+}
+
+function tokenPoint(index) {
+  if (!layout) return null;
+  const point = layout.pts[index];
+  if (!point) return null;
+  const scale = $('#map').clientWidth / MAP_W;
+  return { x: point[0] * scale, y: point[1] * scale, r: layout.r * scale };
+}
+
+function placeTokens(duration = 0) {
+  if (!display || !layout) return;
+  const same = display.r === display.b;
+  for (const color of ['r', 'b']) {
+    const token = $(`#token-${color}`);
+    const point = tokenPoint(display[color]);
+    if (!token || !point) continue;
+    token.hidden = !playerOf(color) && state.phase !== 'over';
+    const size = Math.max(26, Math.round(point.r * 2.05));
+    const shift = same ? (color === state.myColor ? -1 : 1) * size * .36 : 0;
+    token.style.setProperty('--size', `${size}px`);
+    token.style.setProperty('--dur', `${duration}ms`);
+    token.style.transform = `translate(${point.x - size / 2 + shift}px, ${point.y - size * .95}px)`;
+    token.style.zIndex = color === state.turn ? '3' : '2';
+    token.classList.toggle('is-turn', state.phase === 'playing' && state.turn === color);
+  }
+}
+
+function followToken(color, smooth = true) {
+  const scroller = $('#map-scroll');
+  const point = display && tokenPoint(display[color]);
+  if (!scroller || !point) return;
+  const top = scroller.scrollTop; const height = scroller.clientHeight;
+  if (point.y < top + 90 || point.y > top + height - 70) {
+    scroller.scrollTo({ top: Math.max(0, point.y - height / 2), behavior: smooth ? 'smooth' : 'auto' });
+  }
+}
 
 function renderBoard() {
   if (!state.board) return;
-  const cols = boardCols();
-  const key = `${state.code}:${state.gameNumber}:${cols}`;
+  const mobile = window.matchMedia('(max-width: 760px)').matches;
+  const key = `${state.code}:${state.gameNumber}:${mobile}`;
   if (builtBoardKey !== key) {
     builtBoardKey = key;
-    const tiles = $('#tiles');
-    tiles.textContent = '';
-    tiles.style.setProperty('--cols', cols);
-    state.board.forEach((square, index) => {
-      const row = Math.floor(index / cols);
-      const offset = index % cols;
-      const col = row % 2 === 0 ? offset : cols - 1 - offset;
-      const tile = document.createElement('div');
-      tile.className = `tile t-${square.type}`;
-      tile.id = `tile-${index}`;
-      tile.style.gridRow = String(row + 1);
-      tile.style.gridColumn = String(col + 1);
-      const [icon, label] = SQUARE_INFO[square.type](square);
-      tile.title = square.type === 'task' ? `第 ${index} 格：任务格，踩到抽一张任务卡` : `第 ${index} 格：${label || icon}`;
-      const no = document.createElement('span'); no.className = 'tile-no'; no.textContent = index;
-      const iconEl = document.createElement('span'); iconEl.className = 'tile-icon'; iconEl.textContent = icon;
-      tile.append(no, iconEl);
-      if (label) {
-        const labelEl = document.createElement('span'); labelEl.className = 'tile-label'; labelEl.textContent = label;
-        tile.append(labelEl);
-      }
-      tiles.append(tile);
-    });
+    buildMap();
     const tokens = $('#tokens');
     tokens.textContent = '';
     for (const color of ['r', 'b']) {
@@ -371,59 +618,14 @@ function renderBoard() {
       token.append(bob);
       tokens.append(token);
     }
-    scheduleLayout();
+    placeTokens(0);
+    requestAnimationFrame(() => followToken(state.myColor, false));
   }
   for (const color of ['r', 'b']) {
     const token = $(`#token-${color}`);
     if (token) token.querySelector('.bob').textContent = playerOf(color)?.avatar || (color === 'r' ? '🔴' : '🔵');
   }
-  placeTokens();
-}
-
-let layoutFrame = 0;
-function scheduleLayout() {
-  if (layoutFrame) return;
-  layoutFrame = requestAnimationFrame(() => {
-    layoutFrame = 0;
-    drawRoad();
-    placeTokens(false);
-  });
-}
-
-function tileCenter(index) {
-  const tile = $(`#tile-${index}`);
-  if (!tile) return null;
-  return { x: tile.offsetLeft + tile.offsetWidth / 2, y: tile.offsetTop + tile.offsetHeight / 2, size: tile.offsetWidth };
-}
-
-// 把所有格子的中心连成一条虚线小路，看出蛇形的走向。
-function drawRoad() {
-  const svg = $('#road');
-  if (!state?.board || !svg) return;
-  const points = state.board.map((_, index) => tileCenter(index)).filter(Boolean);
-  if (!points.length) return;
-  const d = points.map((point, i) => `${i ? 'L' : 'M'}${point.x.toFixed(1)} ${point.y.toFixed(1)}`).join(' ');
-  svg.innerHTML = `<path d="${d}" fill="none" stroke="rgba(255,255,255,.09)" stroke-width="${Math.max(10, points[0].size * .32)}" stroke-linejoin="round" stroke-linecap="round"/>`
-    + `<path d="${d}" fill="none" stroke="rgba(255,255,255,.22)" stroke-width="2" stroke-dasharray="2 9" stroke-linecap="round"/>`;
-}
-
-function placeTokens(animate = true) {
-  if (!display || !state?.board) return;
-  const same = display.r === display.b;
-  for (const color of ['r', 'b']) {
-    const token = $(`#token-${color}`);
-    const center = tileCenter(display[color]);
-    if (!token || !center) continue;
-    const present = Boolean(playerOf(color)) || state.phase === 'over';
-    token.hidden = !present;
-    const size = Math.round(center.size * .56);
-    const shift = same ? (color === state.myColor ? -1 : 1) * size * .3 : 0;
-    token.style.setProperty('--size', `${size}px`);
-    if (!animate) token.style.transition = 'none';
-    token.style.transform = `translate(${center.x - size / 2 + shift}px, ${center.y - size / 2 - (same ? 0 : size * .08)}px)`;
-    if (!animate) requestAnimationFrame(() => { token.style.transition = ''; });
-    token.style.zIndex = color === state.turn ? '2' : '1';
-  }
+  if (!animating) placeTokens(180);
 }
 
 function hopToken(color) {
@@ -434,15 +636,20 @@ function hopToken(color) {
   token.classList.add('hop');
 }
 
-/* ---------- 骰子与走棋动画 ---------- */
-function setDiceFace(value) {
-  diceEl.dataset.value = String(value);
+/* ---------- 骰子 ---------- */
+function setDiceFace(dice) {
+  const value = typeof dice === 'number' ? dice : dice.value;
+  const showNumber = typeof dice === 'object' && (value > 6 || dice.mods?.length);
+  diceEl.classList.toggle('show-num', Boolean(showNumber));
+  diceEl.dataset.value = String(showNumber ? 0 : value);
+  diceEl.querySelector('.num').textContent = showNumber ? value : '';
+  diceEl.title = typeof dice === 'object' && dice.mods?.length ? `掷出 ${dice.faces.join('、')}，${dice.mods.join('、')} → ${value}` : '';
   diceEl.setAttribute('aria-label', `骰子 ${value} 点`);
 }
 
-function rollDiceAnimation(finalValue) {
+function rollDiceAnimation(dice) {
   const duration = 620;
-  busyUntil = Math.max(busyUntil, Date.now() + duration);
+  diceRollingUntil = Date.now() + duration;
   diceEl.classList.remove('rolling');
   void diceEl.offsetWidth;
   diceEl.classList.add('rolling');
@@ -451,9 +658,9 @@ function rollDiceAnimation(finalValue) {
   timers.push(ticker);
   timers.push(setTimeout(() => {
     clearInterval(ticker);
-    setDiceFace(finalValue);
+    setDiceFace(dice);
     diceEl.classList.remove('rolling');
-    if (!moveAnimating && state?.positions) display = { ...state.positions };
+    if (!animating && state?.positions) display = { ...state.positions };
     render();
   }, duration));
 }
@@ -461,55 +668,110 @@ function rollDiceAnimation(finalValue) {
 function clearTimers() {
   for (const timer of timers) { clearTimeout(timer); clearInterval(timer); }
   timers = [];
-  busyUntil = 0;
-  moveAnimating = false;
+  diceRollingUntil = 0;
+  animGen += 1;
+  animating = false;
+  $('#flash-stage').hidden = true;
 }
 
-function playMove(move, delay) {
-  if (!display) display = { r: 0, b: 0 };
-  display[move.color] = move.from;
-  moveAnimating = true;
-  const total = delay + move.path.length * STEP_MS;
-  busyUntil = Math.max(busyUntil, Date.now() + total + 120);
-  move.path.forEach((position, index) => {
-    timers.push(setTimeout(() => {
-      display[move.color] = position;
-      const last = index === move.path.length - 1;
-      if (move.kind === 'swap' && last) display = { ...state.positions };
-      hopToken(move.color);
-      if (move.kind === 'swap' && last) hopToken(other(move.color));
-      if (soundEnabled) playTone(320 + index * 22, .05, 'triangle', .035);
-      placeTokens();
-      renderSeats();
-    }, delay + (index + 1) * STEP_MS));
-  });
-  timers.push(setTimeout(() => {
-    display = { ...state.positions };
-    busyUntil = 0;
-    moveAnimating = false;
-    afterLanding(move);
-    render();
-  }, total + 140));
-}
+const sleep = (ms) => new Promise((resolve) => { timers.push(setTimeout(resolve, ms)); });
 
-function afterLanding(move) {
-  const landing = Math.min(state.finish, move.from + (state.dice?.value || 0));
-  const square = state.board?.[landing];
-  const tile = $(`#tile-${landing}`);
-  if (tile) {
-    tile.classList.remove('pulse');
-    void tile.offsetWidth;
-    tile.classList.add('pulse');
-  }
-  if (square && LANDING_TOAST[square.type]) {
-    const who = move.color === state.myColor ? '你' : nameOf(move.color);
-    showToast(`${who}踩到 ${LANDING_TOAST[square.type](square)}`);
-    if (soundEnabled) {
-      if (['forward', 'again'].includes(square.type)) { playTone(660, .1, 'triangle', .05); setTimeout(() => playTone(880, .14, 'triangle', .05), 90); }
-      else if (['back', 'pause'].includes(square.type)) { playTone(330, .12, 'triangle', .05); setTimeout(() => playTone(220, .16, 'triangle', .05), 100); }
-      else if (square.type === 'swap') { playTone(520, .1, 'sine', .05); setTimeout(() => playTone(520, .1, 'sine', .05), 140); }
+async function playMoves(lastMove, delay) {
+  const gen = ++animGen;
+  animating = true;
+  display = { ...state.positions };
+  for (const move of [...lastMove.moves].reverse()) display[move.color] = move.from;
+  placeTokens(0);
+  try {
+    if (delay) await sleep(delay);
+    for (let k = 0; k < lastMove.moves.length; k++) {
+      if (gen !== animGen) return;
+      const move = lastMove.moves[k];
+      if (move.kind === 'step' || move.kind === 'jump') {
+        for (const [i, position] of move.path.entries()) {
+          display[move.color] = position;
+          placeTokens(150);
+          hopToken(move.color);
+          followToken(move.color);
+          if (soundEnabled) playTone(move.kind === 'jump' ? 520 + i * 40 : 320 + i * 22, .05, 'triangle', .035);
+          await sleep(STEP_MS);
+          if (gen !== animGen) return;
+        }
+      } else {
+        // 梯子、滑梯、交换：一口气滑过去；连续两个交换同时动
+        const group = [move];
+        if (move.kind === 'swap' && lastMove.moves[k + 1]?.kind === 'swap') { group.push(lastMove.moves[k + 1]); k += 1; }
+        const duration = move.kind === 'ladder' ? 750 : move.kind === 'slide' ? 900 : 550;
+        for (const m of group) display[m.color] = m.path[m.path.length - 1];
+        if (soundEnabled) playGlideSound(move.kind);
+        placeTokens(duration);
+        await sleep(duration + 80);
+        followToken(move.color);
+      }
+      if (k === 0 && (lastMove.fate || lastMove.item)) {
+        await showFlash(lastMove);
+        if (gen !== animGen) return;
+      }
+    }
+    if (!lastMove.moves.length && (lastMove.fate || lastMove.item)) await showFlash(lastMove);
+  } finally {
+    if (gen === animGen) {
+      animating = false;
+      display = state?.positions ? { ...state.positions } : display;
+      render();
+      try { afterLanding(lastMove); } catch (error) { console.error(error); }
     }
   }
+}
+
+async function showFlash(lastMove) {
+  const card = $('#flash-card');
+  const stage = $('#flash-stage');
+  card.className = 'flash-card';
+  if (lastMove.fate) {
+    card.classList.add(lastMove.fate.tone);
+    $('#flash-kind').textContent = '命运';
+    $('#flash-title').textContent = lastMove.fate.title;
+    const extra = lastMove.item ? `：${ITEM_INFO[lastMove.item].name}` : '';
+    $('#flash-text').textContent = lastMove.fate.text + extra;
+    $('#flash-icon').innerHTML = svgIcon('question', lastMove.fate.tone === 'bad' ? '#e0475f' : lastMove.fate.tone === 'good' ? '#2fae84' : '#8e6bd8');
+    if (soundEnabled) { playTone(523, .12, 'sine', .05); setTimeout(() => playTone(lastMove.fate.tone === 'bad' ? 392 : 784, .2, 'sine', .05), 120); }
+  } else {
+    card.classList.add('chest');
+    $('#flash-kind').textContent = '宝箱';
+    const info = ITEM_INFO[lastMove.item];
+    $('#flash-title').textContent = info.name;
+    $('#flash-text').textContent = info.desc;
+    $('#flash-icon').innerHTML = svgIcon(info.icon, '#e8a21a');
+    if (soundEnabled) [660, 880, 1100].forEach((f, i) => setTimeout(() => playTone(f, .12, 'triangle', .045), i * 90));
+  }
+  stage.hidden = false;
+  await sleep(1900);
+  stage.hidden = true;
+}
+
+function afterLanding(lastMove) {
+  if (!lastMove.notes?.length) return;
+  const who = lastMove.color === state.myColor ? '你' : nameOf(lastMove.color);
+  const important = lastMove.notes.filter((note) => !note.startsWith('安全空地'));
+  if (important.length) showToast(`${who}：${important.join(' ')}`);
+  else showToast(`${who}站在安全空地，歇口气`);
+}
+
+function playGlideSound(kind) {
+  primeAudio();
+  if (!audioContext) return;
+  const oscillator = audioContext.createOscillator();
+  const gain = audioContext.createGain();
+  const start = audioContext.currentTime;
+  const up = kind === 'ladder';
+  oscillator.type = 'sine';
+  oscillator.frequency.setValueAtTime(up ? 330 : 990, start);
+  oscillator.frequency.exponentialRampToValueAtTime(up ? 990 : 260, start + .6);
+  gain.gain.setValueAtTime(.05, start);
+  gain.gain.exponentialRampToValueAtTime(.001, start + .7);
+  oscillator.connect(gain); gain.connect(audioContext.destination);
+  oscillator.start(start); oscillator.stop(start + .7);
 }
 
 /* ---------- 操作台 ---------- */
@@ -525,16 +787,100 @@ function renderDock() {
   else if (state.players.length < 2) text = '对方离开了';
   else if (state.step === 'task') text = state.card?.color === me ? '你在做任务' : `${nameOf(state.card?.color)}在做任务`;
   else if (state.step === 'penalty') text = state.card?.color === me ? '你在受罚 😈' : `${nameOf(state.card?.color)}在受罚 😈`;
+  else if (state.step === 'duel') text = '⚔️ 对决中';
   else text = myTurn ? '轮到你了！' : `等${nameOf(state.turn)}掷骰子`;
   $('#turn-text').textContent = text;
   $('#roll-dice').textContent = canRoll ? '掷骰子' : myTurn && state.step === 'roll' ? '…' : '等待中';
+  renderBag(canRoll);
+}
+
+function renderBag(canUse) {
+  const me = state.myColor;
+  const items = state.items?.[me] || [];
+  const slots = $('#bag-slots');
+  slots.textContent = '';
+  $('#dice-dock').classList.toggle('show-bag', items.length > 0);
+  for (let i = 0; i < 3; i++) {
+    const item = items[i];
+    const button = document.createElement('button');
+    button.className = 'bag-slot';
+    if (!item) {
+      button.classList.add('empty');
+      button.textContent = '空';
+      button.disabled = true;
+      button.title = '踩宝箱可以开出道具';
+    } else {
+      const info = ITEM_INFO[item];
+      const usable = canUse && item !== 'shield';
+      button.classList.toggle('usable', usable);
+      button.disabled = !usable;
+      button.innerHTML = svgIcon(info.icon, item === 'shield' ? '#8ff0c9' : '#ffc83d');
+      button.append(info.name);
+      button.title = `${info.name}：${info.desc}${item === 'shield' ? '（自动生效）' : usable ? '（点击使用）' : '（轮到你、掷骰前可以用）'}`;
+      if (usable) button.addEventListener('click', () => socket.emit('useItem', { item }));
+    }
+    slots.append(button);
+  }
+  const buffs = $('#buffs');
+  buffs.textContent = '';
+  const flags = state.flags?.[me] || {};
+  const add = (text, bad) => {
+    const chip = document.createElement('span');
+    chip.className = `buff${bad ? ' bad' : ''}`;
+    chip.textContent = text;
+    buffs.append(chip);
+  };
+  if (flags.twoDice) add('双骰');
+  if (flags.boost) add('+3');
+  if (flags.lucky) add('点数翻倍');
+  if (flags.slowed) add('被减速', true);
+  if (flags.forceDeep) add('被点将', true);
+}
+
+/* ---------- 对决 ---------- */
+function renderDuel() {
+  const stage = $('#duel-stage');
+  const duel = state.duel;
+  if (state.step !== 'duel' || !duel || state.phase !== 'playing' || isBusy()) {
+    stage.hidden = true;
+    return;
+  }
+  const wasHidden = stage.hidden;
+  stage.hidden = false;
+  if (wasHidden && soundEnabled) { playTone(196, .18, 'sawtooth', .05); setTimeout(() => playTone(294, .25, 'sawtooth', .05), 160); }
+  const me = state.myColor;
+  const fill = (element, color) => {
+    const player = playerOf(color);
+    element.textContent = '';
+    element.style.setProperty('--c', PLAYER_HEX[color]);
+    const avatar = document.createElement('div');
+    avatar.className = 'avatar';
+    avatar.textContent = player?.avatar || '?';
+    const who = document.createElement('div');
+    who.className = 'who';
+    who.textContent = color === me ? '你' : nameOf(color);
+    const die = document.createElement('div');
+    const rolled = duel.rolls[color];
+    die.className = `duel-die ${rolled ? 'done' : 'wait'}`;
+    die.textContent = rolled ? '✓' : '?';
+    die.title = rolled ? '已经掷了，两人都掷完才揭晓' : '还没掷';
+    element.append(avatar, who, die);
+  };
+  fill($('#duel-me'), me);
+  fill($('#duel-rival'), other(me));
+  $('#duel-note').textContent = duel.last
+    ? `上一轮 ${duel.last[me]} : ${duel.last[other(me)]} 平局，再来一次！`
+    : duel.rolls[me] ? `等${nameOf(other(me))}掷…` : '点数小的人做任务。';
+  const button = $('#duel-roll');
+  button.disabled = Boolean(duel.rolls[me]);
+  button.textContent = duel.rolls[me] ? '已掷，等对方' : '掷骰子';
 }
 
 /* ---------- 抽卡 ---------- */
 function renderCard() {
   const stage = $('#card-stage');
   const card = state.card;
-  if (!card || state.phase !== 'playing' || isBusy()) {
+  if (!card || state.phase !== 'playing' || state.step === 'duel' || isBusy()) {
     stage.hidden = true;
     if (!card) shownCardSeq = null;
     return;
@@ -549,7 +895,8 @@ function renderCard() {
   $('#card-tier').textContent = TIER_META[card.tier]?.label || '';
   $('#card-text').textContent = card.text;
   const owner = playerOf(card.color);
-  $('#card-owner').textContent = `${owner?.avatar || ''} ${mine ? '你' : nameOf(card.color)}抽到 · 第 ${card.square} 格`;
+  const duelNote = card.fromDuel ? ` · 对决 ${card.fromDuel[me]} : ${card.fromDuel[other(me)]}` : '';
+  $('#card-owner').textContent = `${owner?.avatar || ''} ${mine ? '你' : nameOf(card.color)}抽到 · 第 ${card.square} 格${duelNote}`;
   if (isNew) {
     shownCardSeq = card.seq;
     flip.classList.remove('is-open');

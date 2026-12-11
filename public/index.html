@@ -61,6 +61,10 @@
           <h2 class="stage-title">准备阶段</h2>
           <p class="stage-sub">选好这局要抽哪几种卡。卡池是你们俩共用的，加的卡会一直保存。</p>
           <div class="tier-group">
+            <h3>地图长度</h3>
+            <div id="length-row" class="tier-row"></div>
+          </div>
+          <div class="tier-group">
             <h3>任务卡</h3>
             <div id="task-tiers" class="tier-row"></div>
           </div>
@@ -73,19 +77,23 @@
             <button id="start-game" class="btn btn-primary btn-big">开始游戏</button>
           </div>
           <ul class="howto">
-            <li><b>任务格</b>抽一张任务卡，做完由对方判定</li>
-            <li><b>没做到</b>抽一张惩罚卡，每局有一次免死金牌</li>
-            <li><b>彩色格</b>前进、后退、再掷一次、暂停、交换位置</li>
-            <li><b>先到终点</b>的人获胜，点数多了也算到达</li>
+            <li><b>任务格</b>抽一张任务卡，做完由对方判定；没做到抽惩罚卡</li>
+            <li><b>命运格</b>随机事件，有好有坏</li>
+            <li><b>宝箱</b>开出道具存进背包，掷骰前可以用</li>
+            <li><b>对决格</b>两人比点数，小的做任务</li>
+            <li><b>梯子 / 滑梯</b>爬上去，或者一路滑回去</li>
+            <li><b>安全空地</b>什么都不发生，站着时不会被换走</li>
           </ul>
         </div>
 
         <div id="board-zone" class="board-zone" hidden>
-          <div id="board" class="board">
-            <svg id="road" class="road" aria-hidden="true"></svg>
-            <div id="tiles" class="tiles"></div>
-            <div id="tokens" class="tokens-layer"></div>
+          <div id="map-scroll" class="map-scroll">
+            <div id="map" class="map">
+              <svg id="map-svg" class="map-svg" xmlns="http://www.w3.org/2000/svg" aria-label="冒险地图"></svg>
+              <div id="tokens" class="tokens-layer"></div>
+            </div>
           </div>
+          <div id="legend" class="legend" aria-label="图例"></div>
 
           <!-- 抽到的卡：盖在棋盘上，不挡聊天 -->
           <div id="card-stage" class="card-stage" hidden>
@@ -101,6 +109,29 @@
             </div>
             <p id="card-hint" class="card-hint"></p>
             <div id="card-actions" class="card-actions"></div>
+          </div>
+
+          <div id="duel-stage" class="card-stage" hidden>
+            <div class="duel-box">
+              <h2 class="duel-title">⚔️ 对决</h2>
+              <p class="duel-sub">两人各掷一次，点数小的抽一张任务卡</p>
+              <div class="duel-row">
+                <div id="duel-me" class="duel-side"></div>
+                <span class="duel-vs">VS</span>
+                <div id="duel-rival" class="duel-side"></div>
+              </div>
+              <p id="duel-note" class="duel-note"></p>
+              <button id="duel-roll" class="btn btn-primary btn-big">掷骰子</button>
+            </div>
+          </div>
+
+          <div id="flash-stage" class="card-stage flash-stage" hidden>
+            <div id="flash-card" class="flash-card">
+              <div class="flash-head"><span id="flash-kind"></span></div>
+              <div id="flash-icon" class="flash-icon"></div>
+              <h3 id="flash-title"></h3>
+              <p id="flash-text"></p>
+            </div>
           </div>
 
           <div id="result-stage" class="card-stage result-stage" hidden>
@@ -122,11 +153,15 @@
       <aside class="console">
         <div id="dice-dock" class="dice-dock" hidden>
           <div id="dice" class="dice" data-value="1" aria-label="骰子">
-            <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+            <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><b class="num"></b>
           </div>
           <div class="dock-copy">
             <p id="turn-text" class="turn-text">等待开始</p>
             <button id="roll-dice" class="btn btn-primary" disabled>掷骰子</button>
+          </div>
+          <div class="bag">
+            <div class="bag-head"><span>背包</span><span id="buffs" class="buffs"></span></div>
+            <div id="bag-slots" class="bag-slots"></div>
           </div>
         </div>
 
@@ -143,7 +178,7 @@
               <button class="item" data-item="tomato" title="扔番茄">🍅</button>
               <button class="item" data-item="flower" title="送鲜花">🌹</button>
               <button class="item" data-item="heart" title="送爱心">❤️</button>
-              <button class="item" data-item="slipper" title="扔拖鞋">🩴</button>
+              <button class="item" data-item="slipper" title="扔鞋子">👟</button>
               <button class="item" data-item="bomb" title="扔炸弹">💣</button>
             </div>
           </div>

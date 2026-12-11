@@ -10,7 +10,6 @@ const PORT = Number(process.env.PORT) || 3000;
 const ITEM_TYPES = new Set(['egg', 'tomato', 'flower', 'heart', 'slipper', 'bomb']);
 const AVATARS = ['🐱', '🐶', '🐰', '🦊', '🐼', '🐸', '🐧', '🦄', '🐯', '🐨', '🐹', '🐙'];
 const DEFAULT_NAMES = { r: '红方', b: '蓝方' };
-const FREE_PASSES = 1;
 const FEED_LIMIT = 120;
 const app = express();
 const server = http.createServer(app);
@@ -55,46 +54,67 @@ function tierCounts() {
 }
 
 function startGame(room) {
-  room.board = G.createBoard();
-  room.positions = { r: 0, b: 0 };
-  room.paused = { r: 0, b: 0 };
-  room.freePass = { r: FREE_PASSES, b: FREE_PASSES };
+  room.g = G.newGame(room.length);
   room.phase = 'playing';
   room.step = 'roll';
   room.turn = room.result ? G.other(room.result.winner) : 'r';
   room.dice = null;
   room.card = null;
+  room.duel = null;
   room.lastMove = null;
   room.result = null;
   room.rematchVotes.clear();
   room.gameNumber += 1;
-  system(room, `第 ${room.gameNumber} 局开始！${nameOf(room, room.turn)}先掷骰子。`, 'highlight');
+  system(room, `第 ${room.gameNumber} 局开始（${room.length} 格）！${nameOf(room, room.turn)}先掷骰子。`, 'highlight');
 }
 
 function backToLobby(room) {
-  Object.assign(room, { phase: 'lobby', board: null, positions: null, card: null, lastMove: null, result: null, dice: null });
+  Object.assign(room, { phase: 'lobby', g: null, card: null, duel: null, lastMove: null, result: null, dice: null });
   room.rematchVotes.clear();
 }
 
 function advanceTurn(room) {
   let next = G.other(room.turn);
-  if (room.paused[next] > 0) {
-    room.paused[next] -= 1;
+  if (room.g.paused[next] > 0) {
+    room.g.paused[next] -= 1;
     system(room, `${nameOf(room, next)}暂停一回合，${nameOf(room, room.turn)}继续掷。`);
     next = room.turn;
   }
   room.turn = next;
   room.step = 'roll';
   room.card = null;
+  room.duel = null;
 }
 
-function recordMove(room, color, from, path, kind) {
+function recordMoves(room, moves, extra = {}) {
   room.moveSeq += 1;
-  room.lastMove = { seq: room.moveSeq, color, from, path, kind };
+  room.lastMove = { seq: room.moveSeq, moves, ...extra };
 }
 
 function drawFor(room, kind, excludeId = null) {
   return C.drawCard(room.decks[kind], pool, enabledTiers(room, kind), Math.random, excludeId);
+}
+
+/** 给某人抽任务卡；被「点将」的话这张必须是走心真心话。 */
+function dealTask(room, color, square) {
+  let card = null;
+  const flags = room.g.flags[color];
+  if (flags.forceDeep) {
+    flags.forceDeep = false;
+    if (room.tiers.deep && pool.cards.some((c) => c.tier === 'deep')) card = C.drawCard(room.decks.task, pool, ['deep']);
+  }
+  card = card || drawFor(room, 'task');
+  room.cardSeq += 1;
+  room.card = { ...card, seq: room.cardSeq, color, square, swapped: false };
+  room.step = 'task';
+  return room.card;
+}
+
+function finishGame(room, winner, extra = {}) {
+  room.result = { winner, ...extra };
+  room.phase = 'over';
+  room.card = null;
+  room.duel = null;
 }
 
 function publicState(room, player) {
@@ -112,21 +132,26 @@ function publicState(room, player) {
     phase: room.phase,
     tiers: room.tiers,
     tierCounts: tierCounts(),
-    board: room.board,
-    positions: room.positions,
-    paused: room.paused,
-    freePass: room.freePass,
+    length: room.length,
+    board: room.g?.board || null,
+    positions: room.g?.pos || null,
+    paused: room.g?.paused || null,
+    freePass: room.g?.passes || null,
+    items: room.g?.items || null,
+    flags: room.g?.flags || null,
+    duel: room.duel ? { rolls: room.duel.rolls, last: room.duel.last, round: room.duel.round } : null,
     turn: room.turn,
     step: room.step,
     dice: room.dice,
     card: room.card ? {
       seq: room.card.seq, kind: room.card.kind, tier: room.card.tier, text: room.card.text, color: room.card.color,
       square: room.card.square, canSwap: room.card.kind === 'task' && !room.card.swapped,
+      fromDuel: room.card.fromDuel || null,
     } : null,
     lastMove: room.lastMove,
     result: room.result,
     feed: room.feed.slice(-80),
-    finish: G.FINISH,
+    finish: room.g ? room.g.board.length - 1 : room.length - 1,
     gameNumber: room.gameNumber,
     rematchRequested: room.rematchVotes.has(player.socketId),
     rematchVotes: room.rematchVotes.size,
@@ -205,10 +230,9 @@ io.on('connection', (socket) => {
       phase: 'lobby',
       tiers: { normal: true, deep: true, light: true, medium: true, heavy: true },
       decks: { task: {}, penalty: {} },
-      board: null,
-      positions: null,
-      paused: { r: 0, b: 0 },
-      freePass: { r: FREE_PASSES, b: FREE_PASSES },
+      length: 72,
+      g: null,
+      duel: null,
       turn: 'r',
       step: 'roll',
       dice: null,
@@ -264,6 +288,17 @@ io.on('connection', (socket) => {
     broadcastRoom(room);
   });
 
+  socket.on('setLength', ({ length } = {}) => {
+    const ctx = context(socket);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (room.phase !== 'lobby') return sendError(socket, '对局中不能改棋盘长度。');
+    if (!G.LENGTHS.includes(length)) return;
+    room.length = length;
+    system(room, `${player.name}把棋盘设成了 ${length} 格。`);
+    broadcastRoom(room);
+  });
+
   socket.on('startGame', () => {
     const ctx = context(socket);
     if (!ctx) return;
@@ -286,37 +321,74 @@ io.on('connection', (socket) => {
     const { room, player } = ctx;
     const { color } = player;
     if (room.turn !== color) return sendError(socket, '还没有轮到你。');
-    if (room.step !== 'roll') return sendError(socket, '先把当前的卡处理完。');
-
-    const value = rollDie();
+    if (room.step !== 'roll') return sendError(socket, '先把当前的事处理完。');
+    const g = room.g;
+    const roll = G.computeRoll(g, color);
     room.diceSeq += 1;
-    room.dice = { value, color, seq: room.diceSeq };
-    const from = room.positions[color];
-    const outcome = G.resolveRoll(room.board, room.positions, color, value);
-    room.positions = outcome.positions;
-    recordMove(room, color, from, outcome.path, outcome.effect);
-    const landedIndex = Math.min(G.FINISH, from + value);
-    const landed = room.board[landedIndex];
+    room.dice = { ...roll, color, seq: room.diceSeq };
+    const res = G.playRoll(g, color, roll.value);
     const name = player.name;
+    const extra = roll.mods.length ? `（${roll.faces.join('、')} → ${roll.mods.join('、')}）` : '';
+    system(room, `${name}掷出 ${roll.value}${extra}。`);
+    if (res.fate) system(room, `❓ 命运卡「${res.fate.title}」：${res.fate.text}`, res.fate.tone === 'bad' ? 'bad' : res.fate.tone === 'good' ? 'good' : 'info');
+    for (const note of res.notes) system(room, note, /挡住|得到|爬梯子|前进|再掷/.test(note) ? 'good' : /后退|滑|暂停|迷路|起点/.test(note) ? 'bad' : 'info');
+    recordMoves(room, res.moves, {
+      landed: res.landed, fate: res.fate, item: res.item, color, notes: res.notes,
+    });
 
-    if (outcome.finished) {
-      system(room, `${name}掷出 ${value}，到达终点！`, 'highlight');
-      room.result = { winner: color };
-      room.phase = 'over';
-      room.card = null;
-    } else if (outcome.task) {
-      const card = drawFor(room, 'task');
-      room.cardSeq += 1;
-      room.card = { ...card, seq: room.cardSeq, color, square: outcome.task.square, swapped: false };
-      room.step = 'task';
-      system(room, `${name}掷出 ${value}，抽到任务：${card.text}`);
+    if (res.winner) {
+      system(room, `🏁 ${nameOf(room, res.winner)}到达终点，获胜！`, 'highlight');
+      finishGame(room, res.winner);
+    } else if (res.action === 'task') {
+      const card = dealTask(room, color, g.pos[color]);
+      system(room, `${name}抽到任务：${card.text}`);
+    } else if (res.action === 'duel') {
+      room.step = 'duel';
+      room.duel = { rolls: {}, round: 1, last: null, square: g.pos[color] };
+      system(room, '⚔️ 对决！两人各掷一次骰子，点小的做任务。', 'highlight');
+    } else if (res.action === 'again') {
+      room.step = 'roll';
     } else {
-      const effect = EFFECT_TEXT[landed.type];
-      system(room, effect ? `${name}掷出 ${value}，踩到「${effect(landed)}」。` : `${name}掷出 ${value}。`, landed.type === 'back' || landed.type === 'pause' ? 'bad' : effect ? 'good' : 'info');
-      if (outcome.pause) room.paused[color] += 1;
-      if (outcome.again) room.step = 'roll';
-      else advanceTurn(room);
+      advanceTurn(room);
     }
+    broadcastRoom(room);
+  });
+
+  socket.on('duelRoll', () => {
+    const ctx = playingContext(socket);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (room.step !== 'duel' || !room.duel) return sendError(socket, '现在没有对决。');
+    if (room.duel.rolls[player.color]) return sendError(socket, '你已经掷过了，等对方。');
+    room.duel.rolls[player.color] = 1 + Math.floor(Math.random() * 6);
+    const { r, b } = room.duel.rolls;
+    if (r && b) {
+      room.duel.last = { r, b };
+      if (r === b) {
+        system(room, `对决 ${r} 比 ${b}，平局，再来！`);
+        room.duel.rolls = {};
+        room.duel.round += 1;
+      } else {
+        const loser = r < b ? 'r' : 'b';
+        system(room, `对决 ${nameOf(room, 'r')} ${r} : ${b} ${nameOf(room, 'b')}，${nameOf(room, loser)}输了！`, 'highlight');
+        const card = dealTask(room, loser, room.duel.square);
+        room.card.fromDuel = room.duel.last;
+        system(room, `${nameOf(room, loser)}抽到任务：${card.text}`);
+        room.duel = null;
+      }
+    }
+    broadcastRoom(room);
+  });
+
+  socket.on('useItem', ({ item } = {}) => {
+    const ctx = playingContext(socket);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (room.turn !== player.color || room.step !== 'roll') return sendError(socket, '轮到你、掷骰子之前才能用道具。');
+    const used = G.useItem(room.g, player.color, item);
+    if (!used.ok) return sendError(socket, used.error);
+    system(room, `🎁 ${player.name}用了「${G.ITEMS[item].name}」：${used.note}`, 'highlight');
+    if (used.moves.length) recordMoves(room, used.moves, { color: player.color, notes: [used.note] });
     broadcastRoom(room);
   });
 
@@ -363,8 +435,8 @@ io.on('connection', (socket) => {
     const { room, player } = ctx;
     if (!room.card || room.step !== 'penalty') return sendError(socket, '现在没有惩罚。');
     if (room.card.color !== player.color) return sendError(socket, '只有受罚的一方能用免死金牌。');
-    if (room.freePass[player.color] <= 0) return sendError(socket, '这局的免死金牌已经用掉了。');
-    room.freePass[player.color] -= 1;
+    if (room.g.passes[player.color] <= 0) return sendError(socket, '你已经没有免死金牌了。');
+    room.g.passes[player.color] -= 1;
     system(room, `${player.name}亮出了免死金牌 🛡️ 这次惩罚免了！`, 'highlight');
     advanceTurn(room);
     broadcastRoom(room);
@@ -448,9 +520,7 @@ io.on('connection', (socket) => {
     const ctx = playingContext(socket);
     if (!ctx) return;
     const { room, player } = ctx;
-    room.result = { winner: G.other(player.color), resigned: true };
-    room.phase = 'over';
-    room.card = null;
+    finishGame(room, G.other(player.color), { resigned: true });
     system(room, `${player.name}认输了。`, 'bad');
     broadcastRoom(room);
   });
@@ -520,9 +590,7 @@ function leaveCurrentRoom(socket) {
   if (room.hostId === socket.id) room.hostId = room.players[0].socketId;
   if (player) system(room, `${player.name}离开了房间。`, 'bad');
   if (room.phase === 'playing' && player) {
-    room.result = { winner: G.other(player.color), left: true };
-    room.phase = 'over';
-    room.card = null;
+    finishGame(room, G.other(player.color), { left: true });
   }
   broadcastRoom(room);
 }

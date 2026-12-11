@@ -1,6 +1,6 @@
 {
   "name": "online-task-feixingqi",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "description": "双人在线任务飞行棋：任务卡、惩罚卡、可更新卡池",
   "main": "server.js",
